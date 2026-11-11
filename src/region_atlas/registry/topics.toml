@@ -1,0 +1,197 @@
+# Controlled topic tree, shared by every layer. IDs are `topic:<key>`; the parent is the key
+# without its last dotted segment. `keywords` drive the keyword classifier for titles and
+# abstracts (grants, filings, and a secondary pass over works); matching is whole-word and
+# case-insensitive.
+
+[topics]
+"ai" = { label = "Artificial intelligence" }
+"ai.foundation-models" = { label = "Foundation models", keywords = ["foundation model", "large language model", "llm", "llms", "pretrained transformer", "pre-trained transformer", "gpt"] }
+"ai.language" = { label = "Language", keywords = ["natural language processing", "nlp", "language model", "machine translation", "question answering"] }
+"ai.vision" = { label = "Vision", keywords = ["computer vision", "image recognition", "object detection", "image segmentation"] }
+"ai.vision.generative" = { label = "Generative imaging", keywords = ["diffusion model", "generative adversarial", "text-to-image", "image generation", "video generation"] }
+"ai.speech" = { label = "Speech and audio", keywords = ["speech recognition", "speech synthesis", "text-to-speech"] }
+"ai.multimodal" = { label = "Multimodal", keywords = ["multimodal", "vision-language", "vision language model"] }
+"ai.learning" = { label = "Learning methods", keywords = ["machine learning", "deep learning", "neural network", "neural networks", "representation learning", "transfer learning", "self-supervised"] }
+"ai.rl" = { label = "Reinforcement learning", keywords = ["reinforcement learning"] }
+"ai.reasoning" = { label = "Reasoning and planning", keywords = ["automated reasoning", "theorem proving", "planning algorithm", "chain-of-thought"] }
+"ai.agents" = { label = "Agents", keywords = ["multi-agent", "ai agent", "ai agents", "agentic", "autonomous agent"] }
+"ai.robotics" = { label = "Robotics", keywords = ["robot", "robotic", "robotics", "manipulation policy", "embodied"] }
+"ai.graph" = { label = "Graph learning", keywords = ["graph neural network", "graph neural networks"] }
+"ai.data" = { label = "Data mining", keywords = ["data mining", "anomaly detection", "clustering algorithm"] }
+"ai.safety" = { label = "Safety and robustness", keywords = ["ai safety", "ai alignment", "value alignment", "adversarial robustness", "adversarial attack", "interpretability", "explainable ai"] }
+"ai.ethics-policy" = { label = "Ethics and governance", keywords = ["ai ethics", "ai governance", "algorithmic fairness", "ai regulation"] }
+"ai.privacy" = { label = "Privacy and security", keywords = ["differential privacy", "federated learning", "privacy-preserving"] }
+"ai.quantum" = { label = "Quantum computing", keywords = ["quantum computing", "quantum computer", "quantum algorithm", "qubit", "qubits"] }
+"ai.compute" = { label = "Compute" }
+"ai.compute.chips" = { label = "Chips and hardware", keywords = ["semiconductor", "semiconductors", "integrated circuit", "integrated circuits", "advanced computing", "gpu", "gpus", "accelerator chip", "vlsi", "fpga", "lithography"] }
+"ai.compute.systems" = { label = "Systems and datacenters", keywords = ["datacenter", "data center", "distributed training", "high-performance computing", "supercomputer", "parallel computing"] }
+"ai.applications" = { label = "AI applications" }
+"ai.applications.health" = { label = "AI in health", keywords = ["clinical machine learning", "medical ai", "ai in healthcare", "clinical decision support", "medical image analysis"] }
+"ai.applications.science" = { label = "AI for science", keywords = ["ai for science", "scientific machine learning", "materials discovery"] }
+"ai.applications.finance" = { label = "AI in finance", keywords = ["algorithmic trading", "financial forecasting"] }
+
+"bio" = { label = "Biology and medicine" }
+"bio.genomics" = { label = "Genomics", keywords = ["genomics", "genome", "genomic", "sequencing", "chromatin", "epigenetic", "epigenomics"] }
+"bio.genomics.single-cell" = { label = "Single-cell and spatial", keywords = ["single-cell", "single cell", "spatial transcriptomics", "scrna-seq"] }
+"bio.genetics-clinical" = { label = "Clinical genetics", keywords = ["rare disease", "genetic variant", "hereditary", "gwas"] }
+"bio.gene-editing" = { label = "Gene editing and therapy", keywords = ["crispr", "gene editing", "gene therapy", "base editing", "prime editing", "aav"] }
+"bio.molecular" = { label = "Molecular biology", keywords = ["molecular mechanism", "transcription factor", "rna splicing", "protein synthesis"] }
+"bio.cell" = { label = "Cell biology", keywords = ["cell biology", "stem cell", "stem cells", "organoid", "organoids"] }
+"bio.structural" = { label = "Structural biology", keywords = ["protein structure", "cryo-em", "crystallography", "structural biology", "protein folding"] }
+"bio.protein-design" = { label = "Protein design", keywords = ["protein design", "de novo protein", "antibody design", "protein language model"] }
+"bio.drug-discovery" = { label = "Drug discovery", keywords = ["drug discovery", "drug design", "small molecule", "lead optimization", "virtual screening"] }
+"bio.pharmacology" = { label = "Pharmacology", keywords = ["pharmacology", "pharmacokinetics", "pharmacodynamics", "clinical trial", "clinical trials"] }
+"bio.immunology" = { label = "Immunology", keywords = ["immunology", "immune", "t cell", "t cells", "antibody", "antibodies", "vaccine", "vaccines", "immunotherapy"] }
+"bio.microbiology" = { label = "Microbiology and virology", keywords = ["microbiome", "bacterial", "bacteria", "virus", "viral", "virology", "pathogen", "antimicrobial"] }
+"bio.neuro" = { label = "Neuroscience", keywords = ["neuroscience", "neuron", "neurons", "neural circuit", "brain", "neurodegenerative", "alzheimer"] }
+"bio.oncology" = { label = "Oncology", keywords = ["cancer", "tumor", "tumour", "oncology", "carcinoma", "leukemia", "lymphoma", "metastasis"] }
+"bio.pathology" = { label = "Pathology", keywords = ["pathology", "histology", "histopathology"] }
+"bio.pathology.computational" = { label = "Computational pathology", keywords = ["computational pathology", "digital pathology", "whole slide image", "whole-slide image", "whole slide images", "whole-slide images", "histopathology image", "histopathology images"] }
+"bio.imaging" = { label = "Medical imaging", keywords = ["medical imaging", "radiology", "mri", "ct scan", "pet imaging", "ultrasound imaging", "microscopy"] }
+"bio.biotech" = { label = "Biotechnology", keywords = ["biotechnology", "bioprocess", "biomanufacturing", "synthetic biology", "metabolic engineering"] }
+"bio.biomedical-engineering" = { label = "Biomedical engineering", keywords = ["biomedical engineering", "medical device", "biomaterial", "biomaterials", "tissue engineering", "brain-computer interface"] }
+"bio.computational" = { label = "Computational biology", keywords = ["bioinformatics", "computational biology", "systems biology"] }
+"bio.health-informatics" = { label = "Health informatics", keywords = ["electronic health record", "electronic health records", "health informatics", "digital health"] }
+"bio.aging" = { label = "Aging", keywords = ["aging", "ageing", "longevity", "senescence"] }
+"bio.devbio" = { label = "Developmental biology", keywords = ["developmental biology", "embryo", "embryonic development"] }
+
+# External classifications to topics. `openalex_topic` overrides `openalex_subfield`.
+# The OpenAlex ingest scope is the set of mapped subfields.
+[map.openalex_subfield]
+"1702" = "ai"
+"1707" = "ai.vision"
+"1708" = "ai.compute.systems"
+"1706" = "ai.applications"
+"1312" = "bio.molecular"
+"1303" = "bio.molecular"
+"1313" = "bio.molecular"
+"1311" = "bio.genomics"
+"1307" = "bio.cell"
+"1315" = "bio.structural"
+"1304" = "bio.structural"
+"1305" = "bio.biotech"
+"2402" = "bio.biotech"
+"1306" = "bio.oncology"
+"2730" = "bio.oncology"
+"2734" = "bio.pathology"
+"2741" = "bio.imaging"
+"2403" = "bio.immunology"
+"2723" = "bio.immunology"
+"2404" = "bio.microbiology"
+"2406" = "bio.microbiology"
+"2804" = "bio.neuro"
+"2805" = "bio.neuro"
+"3002" = "bio.drug-discovery"
+"3004" = "bio.pharmacology"
+"3003" = "bio.pharmacology"
+"2204" = "bio.biomedical-engineering"
+"2718" = "bio.health-informatics"
+"2716" = "bio.genetics-clinical"
+"1302" = "bio.aging"
+"1309" = "bio.devbio"
+
+[map.openalex_topic]
+T10181 = "ai.language"
+T10028 = "ai.language"
+T12031 = "ai.language"
+T10664 = "ai.language"
+T11550 = "ai.language"
+T13083 = "ai.language"
+T12262 = "ai.language"
+T10201 = "ai.speech"
+T10883 = "ai.ethics-policy"
+T13851 = "ai.ethics-policy"
+T10764 = "ai.privacy"
+T10951 = "ai.privacy"
+T10682 = "ai.quantum"
+T10462 = "ai.rl"
+T10191 = "ai.robotics"
+T10862 = "ai.applications.health"
+T13702 = "ai.applications.health"
+T10052 = "ai.applications.health"
+T12702 = "ai.applications.health"
+T12874 = "ai.applications.health"
+T10456 = "ai.agents"
+T10906 = "ai.reasoning"
+T11010 = "ai.reasoning"
+T11596 = "ai.reasoning"
+T11689 = "ai.safety"
+T12026 = "ai.safety"
+T11714 = "ai.multimodal"
+T10775 = "ai.vision.generative"
+T11273 = "ai.graph"
+T10320 = "ai.learning"
+T11307 = "ai.learning"
+T11612 = "ai.learning"
+T12535 = "ai.learning"
+T12072 = "ai.learning"
+T11303 = "ai.learning"
+T11901 = "ai.learning"
+T12814 = "ai.learning"
+T10637 = "ai.data"
+T11512 = "ai.data"
+T12761 = "ai.data"
+T11652 = "ai.data"
+T10054 = "ai.compute.systems"
+T14098 = "ai.compute.systems"
+T10904 = "ai.compute.chips"
+T11032 = "ai.compute.chips"
+T12122 = "ai.compute.chips"
+T11289 = "bio.genomics.single-cell"
+T10878 = "bio.gene-editing"
+T10613 = "bio.gene-editing"
+T10044 = "bio.structural"
+T10211 = "bio.drug-discovery"
+T12859 = "bio.pathology.computational"
+T12422 = "ai.applications.health"
+T12254 = "bio.computational"
+T10887 = "bio.computational"
+T10621 = "bio.computational"
+T11642 = "bio.genetics-clinical"
+
+[map.arxiv]
+"cs.AI" = "ai"
+"cs.LG" = "ai.learning"
+"stat.ML" = "ai.learning"
+"cs.CL" = "ai.language"
+"cs.CV" = "ai.vision"
+"cs.RO" = "ai.robotics"
+"cs.SD" = "ai.speech"
+"eess.AS" = "ai.speech"
+"cs.MA" = "ai.agents"
+"cs.CR" = "ai.privacy"
+"cs.AR" = "ai.compute.chips"
+"cs.DC" = "ai.compute.systems"
+"cs.CY" = "ai.ethics-policy"
+"cs.HC" = "ai.applications"
+"cs.IR" = "ai.applications"
+"cs.NE" = "ai.learning"
+"quant-ph" = "ai.quantum"
+"q-fin.CP" = "ai.applications.finance"
+"q-fin.ST" = "ai.applications.finance"
+"q-fin.TR" = "ai.applications.finance"
+"eess.IV" = "bio.imaging"
+"q-bio.GN" = "bio.genomics"
+"q-bio.BM" = "bio.structural"
+"q-bio.QM" = "bio.computational"
+"q-bio.NC" = "bio.neuro"
+"q-bio.MN" = "bio.computational"
+"q-bio.CB" = "bio.cell"
+"q-bio.TO" = "bio.pathology"
+
+[map.digest_field]
+"LLM and NLP" = "ai.language"
+"Computer vision and diffusion" = "ai.vision"
+"Robotics" = "ai.robotics"
+"Speech and audio" = "ai.speech"
+"Biomedical AI" = "ai.applications.health"
+"Quant and finance" = "ai.applications.finance"
+"Other" = "ai"
+
+# Form D industry group (offeringData/industryGroup/industryGroupType).
+[map.sec_industry]
+"Biotechnology" = "bio.biotech"
+"Pharmaceuticals" = "bio.pharmacology"
+"Other Health Care" = "bio"
+"Hospitals and Physicians" = "bio"
+"Computers" = "ai.compute"

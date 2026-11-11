@@ -1,0 +1,60 @@
+# Repository contract
+
+## Purpose and ownership
+
+- This repository owns the `region-atlas` package and CLI: ingest jobs, the DuckDB store, the
+  metric build, the local map server, and the dig-session broker.
+- Workspaces live outside the repository. Every command takes an explicit `--workspace PATH`;
+  do not add workspace discovery, user configuration, or home-directory fallbacks.
+- `papers-cli`, `research-digest`, `social-digest`, and `finresearch` are consumed at their
+  artifact boundary only. Never modify them, and never parse or index the Obsidian vault: vault
+  content reaches the store only as private cards from a dig session.
+- Keep personal paths, contact details, and credentials out of tracked files. Ingest jobs send no
+  contact details; `OPENALEX_API_KEY` is read from the environment when set.
+
+## Layout
+
+- `src/region_atlas/schema.sql`: the store schema. Table and column names follow
+  `docs/DESIGN.md` "## Keys"; change both together.
+- `src/region_atlas/registry/*.toml`: event types, metrics, the topic tree with its mapping
+  tables, and seed places. These are data, loaded by `init`.
+- `src/region_atlas/ingest/`: one module per source. Jobs are idempotent through deterministic
+  `event_id`s, record `source_gap` rows instead of reporting zero, and record `ingest_window`.
+- `src/region_atlas/metrics.py`: full rebuild of the metric table from events.
+- `src/region_atlas/api.py`, `server.py`, `web/`: the read model, the stdlib HTTP server, and the
+  MapLibre front end.
+- `src/region_atlas/dig.py`: the Agent SDK broker, the two dashboard tools, evidence checks,
+  and card export.
+
+## Setup and validation
+
+```bash
+uv sync --group dev
+uv run ruff format src tests && uv run ruff check src tests
+uv run pytest
+```
+
+Run the tests for what you change. Live ingest jobs spend shared API budgets (OpenAlex's
+anonymous budget is per IP and small), so do not run them in tests.
+
+## Rules that carry the design
+
+- `derivation: inferred` events never enter a metric; the registry loader rejects a metric
+  that allows them.
+- Cards are never edited in place: refresh writes a new card with `supersedes`.
+- `verified` on evidence is set only by `evidence.locate` finding the quotation in its source.
+- A card without places never reaches the main view.
+
+## Git
+
+- The base branch is `main`. Do not commit, push, merge, tag, or add a remote without explicit
+  authorization.
+- Commit subjects use `prefix: imperative summary` with a lowercase first word and no trailing
+  period. Prefixes: `feat`, `fix`, `docs`, `refactor`, `test`, `build`, `chore`.
+
+## Documentation
+
+`docs/DESIGN.md` is the specification, copied from the design note. `docs/ARCHITECTURE.md`
+describes how the code realizes it, and `docs/STATUS.md` holds the current state per phase.
+Overwrite status rows; do not append history. Update the owning document in the change that
+alters its subject.

@@ -1,0 +1,38 @@
+# Policy sources that need no credential. Instruments are `instrument` entities with a
+# `branch`; each stage is an `instrument.stage_changed` event with a `stage` of
+# proposed | passed | in_effect | enjoined | struck_down.
+
+# Federal Register: documents grouped into one instrument per Regulation Identifier Number.
+[[federal_register]]
+agency = "industry-and-security-bureau"
+issuer = "place:iso:US"
+issuer_org = "Bureau of Industry and Security"
+terms = ["advanced computing", "semiconductor", "artificial intelligence", "supercomputer"]
+since = "2022-01-01"
+
+# EUR-Lex: watched acts with their Commission proposals.
+[[eur_lex]]
+celex = "32024R1689"
+proposal = "52021PC0206"
+name = "Artificial Intelligence Act"
+
+[[eur_lex]]
+celex = "32023R1781"
+proposal = "52022PC0046"
+name = "European Chips Act"
+
+[[eur_lex]]
+celex = "32021R0821"
+proposal = "52016PC0616"
+name = "Dual-Use Regulation"
+
+# Consolidated Screening List (trade.gov): additions to these lists become `listing.added`.
+[csl]
+url = "https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.csv"
+lists = ["Entity List (EL) - Bureau of Industry and Security"]
+issuer = "place:iso:US"
+
+# Target jurisdictions named in a document's title or abstract (whole words, case-insensitive).
+[targets]
+"place:iso:CN" = ["china", "people's republic of china", "prc", "macau", "chinese"]
+"place:iso:CN-HK" = ["hong kong"]

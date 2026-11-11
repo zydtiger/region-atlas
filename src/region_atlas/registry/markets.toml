@@ -1,0 +1,28 @@
+# Watched prediction-market contracts. Each becomes an `instrument` entity
+# (instrument:polymarket:<slug>); the daily price of its first outcome goes to `series`
+# as <instrument>:<outcome>. `places` ties the contract to the map.
+
+[[polymarket]]
+slug = "us-x-china-agree-to-pace-the-ai-frontier-in-2026"
+places = [{ place_id = "place:iso:US", role = "issuer" }, { place_id = "place:iso:CN", role = "target" }]
+topics = ["topic:ai.ethics-policy"]
+
+[[polymarket]]
+slug = "us-government-removes-public-access-to-a-major-chinese-ai-model-in-2026-20260703203328223"
+places = [{ place_id = "place:iso:US", role = "issuer" }, { place_id = "place:iso:CN", role = "target" }]
+topics = ["topic:ai.foundation-models"]
+
+[[polymarket]]
+slug = "will-deepseek-be-added-to-the-chinese-military-companies-list-by-june-30-2027-20260706225129415"
+places = [{ place_id = "place:iso:US", role = "issuer" }, { place_id = "place:iso:CN", role = "target" }]
+topics = ["topic:ai.foundation-models"]
+
+[[polymarket]]
+slug = "us-enacts-ai-safety-bill-before-2027"
+places = [{ place_id = "place:iso:US", role = "subject" }]
+topics = ["topic:ai.safety"]
+
+[[polymarket]]
+slug = "will-china-invade-taiwan-before-2027"
+places = [{ place_id = "place:iso:CN", role = "subject" }]
+topics = ["topic:ai.compute.chips"]

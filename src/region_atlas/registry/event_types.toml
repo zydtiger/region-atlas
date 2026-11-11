@@ -1,0 +1,11 @@
+# Event type registry. `layer` is a property of the type, not of the event.
+
+[event_types]
+"work.published" = { layer = "research", description = "A paper, preprint, or other scholarly work appeared" }
+"grant.awarded" = { layer = "research", description = "A research grant was awarded or renewed" }
+"round.closed" = { layer = "capital", description = "A company raised an equity or debt round" }
+"fund.closed" = { layer = "capital", description = "A pooled investment fund raised capital" }
+"person.moved" = { layer = "talent", description = "A person's primary affiliation moved between hubs" }
+"instrument.stage_changed" = { layer = "policy", description = "A bill, rule, order, or case reached a new stage" }
+"listing.added" = { layer = "policy", description = "An entity was added to a control or sanctions list" }
+"opinion.signal" = { layer = "opinion", description = "A cluster of posts about one target with a stance" }

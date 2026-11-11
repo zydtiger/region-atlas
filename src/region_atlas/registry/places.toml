@@ -1,0 +1,162 @@
+# Seed places. Hubs carry the rules ingest jobs use to attribute institutions to them:
+#   match.country + match.radius_km  -> OpenAlex institution geo (country code and lat/lon)
+#   match.zip3                       -> US grant and filing addresses (first three ZIP digits)
+#   match.cities + match.sec_codes   -> SEC filing addresses (city name; EDGAR state/country code)
+# Relations: admin_parent, member_of, treated_as (with a regime). Dates are inclusive.
+
+[places."place:m49:001"]
+name = "World"
+level = "world"
+
+# Blocs
+[places."place:bloc:eu"]
+name = "European Union"
+level = "bloc"
+lat = 50.5
+lon = 9.0
+
+[places."place:bloc:five-eyes"]
+name = "Five Eyes"
+level = "bloc"
+lat = 45.0
+lon = -40.0
+
+[places."place:bloc:gba"]
+name = "Greater Bay Area"
+level = "bloc"
+lat = 22.7
+lon = 113.6
+
+# Countries
+[places."place:iso:US"]
+name = "United States"
+level = "country"
+lat = 39.8
+lon = -98.6
+relations = [
+  { parent = "place:bloc:five-eyes", relation = "member_of", valid_from = "1956-01-01" },
+]
+
+[places."place:iso:CN"]
+name = "China"
+level = "country"
+lat = 35.0
+lon = 104.0
+
+[places."place:iso:GB"]
+name = "United Kingdom"
+level = "country"
+lat = 54.0
+lon = -2.5
+relations = [
+  { parent = "place:bloc:five-eyes", relation = "member_of", valid_from = "1946-03-05" },
+  { parent = "place:bloc:eu", relation = "member_of", valid_from = "1973-01-01", valid_to = "2020-01-31" },
+]
+
+# Subnational
+[places."place:iso:US-CA"]
+name = "California"
+level = "subnational"
+lat = 37.2
+lon = -119.5
+relations = [{ parent = "place:iso:US", relation = "admin_parent" }]
+
+[places."place:iso:US-MA"]
+name = "Massachusetts"
+level = "subnational"
+lat = 42.3
+lon = -71.8
+relations = [{ parent = "place:iso:US", relation = "admin_parent" }]
+
+[places."place:iso:CN-GD"]
+name = "Guangdong"
+level = "subnational"
+lat = 23.4
+lon = 113.4
+relations = [{ parent = "place:iso:CN", relation = "admin_parent" }]
+
+[places."place:iso:CN-BJ"]
+name = "Beijing Municipality"
+level = "subnational"
+lat = 40.2
+lon = 116.4
+relations = [{ parent = "place:iso:CN", relation = "admin_parent" }]
+
+# Hong Kong is a subdivision of CN since 1997-07-01. Under US export controls it has been
+# treated as CN since Executive Order 13936 (2020-07-14).
+[places."place:iso:CN-HK"]
+name = "Hong Kong SAR"
+level = "subnational"
+lat = 22.35
+lon = 114.15
+aliases = [{ authority = "iso", native_id = "HK" }]
+relations = [
+  { parent = "place:iso:CN", relation = "admin_parent", valid_from = "1997-07-01" },
+  { parent = "place:iso:CN", relation = "treated_as", regime = "us-export-controls", valid_from = "2020-07-14" },
+  { parent = "place:bloc:gba", relation = "member_of", valid_from = "2019-02-18" },
+]
+
+[places."place:iso:GB-ENG"]
+name = "England"
+level = "subnational"
+lat = 52.5
+lon = -1.5
+relations = [{ parent = "place:iso:GB", relation = "admin_parent" }]
+
+# Hubs
+[places."place:csa:488"]
+name = "Bay Area"
+level = "hub"
+lat = 37.6
+lon = -122.2
+aliases = [{ authority = "geonames", native_id = "5391959" }]
+relations = [{ parent = "place:iso:US-CA", relation = "admin_parent" }]
+match = { country = "US", radius_km = 80, sec_codes = ["CA"], cities = ["san francisco", "south san francisco", "oakland", "berkeley", "emeryville", "alameda", "san jose", "palo alto", "menlo park", "mountain view", "redwood city", "san mateo", "burlingame", "foster city", "san carlos", "belmont", "brisbane", "sunnyvale", "santa clara", "cupertino", "los altos", "los gatos", "fremont", "newark", "hayward", "pleasanton", "walnut creek", "san rafael", "sausalito", "woodside", "atherton", "portola valley", "milpitas", "campbell", "saratoga", "union city", "san leandro", "richmond", "novato", "santa rosa", "napa"], zip3 = ["940", "941", "943", "944", "945", "946", "947", "948", "949", "950", "951", "954"] }
+
+[places."place:csa:148"]
+name = "Boston"
+level = "hub"
+lat = 42.36
+lon = -71.06
+aliases = [{ authority = "geonames", native_id = "4930956" }]
+relations = [{ parent = "place:iso:US-MA", relation = "admin_parent" }]
+match = { country = "US", radius_km = 60, sec_codes = ["MA", "RI"], cities = ["boston", "cambridge", "somerville", "watertown", "waltham", "lexington", "bedford", "burlington", "woburn", "wilmington", "billerica", "newton", "needham", "wellesley", "brookline", "quincy", "braintree", "framingham", "natick", "marlborough", "worcester", "medford", "malden", "everett", "chelsea", "beverly", "danvers", "andover", "north andover", "lowell", "concord", "acton", "maynard", "boxborough", "hopkinton", "norwood", "canton", "dedham", "providence", "chestnut hill", "charlestown", "allston", "brighton"], zip3 = ["015", "016", "017", "018", "019", "020", "021", "022", "023", "024", "027", "028", "029"] }
+
+[places."place:hub:hong-kong"]
+name = "Hong Kong"
+level = "hub"
+lat = 22.32
+lon = 114.17
+aliases = [{ authority = "geonames", native_id = "1819729" }]
+relations = [{ parent = "place:iso:CN-HK", relation = "admin_parent" }]
+match = { country = "HK", radius_km = 40, sec_codes = ["K3"], cities = ["hong kong", "kowloon", "central", "wan chai", "sha tin", "tsim sha tsui", "quarry bay"] }
+
+[places."place:hub:shenzhen"]
+name = "Shenzhen"
+level = "hub"
+lat = 22.6
+lon = 114.05
+aliases = [{ authority = "geonames", native_id = "1795565" }]
+relations = [
+  { parent = "place:iso:CN-GD", relation = "admin_parent" },
+  { parent = "place:bloc:gba", relation = "member_of", valid_from = "2019-02-18" },
+]
+match = { country = "CN", radius_km = 45, sec_codes = ["F4"], cities = ["shenzhen"] }
+
+[places."place:hub:beijing"]
+name = "Beijing"
+level = "hub"
+lat = 39.95
+lon = 116.35
+aliases = [{ authority = "geonames", native_id = "1816670" }]
+relations = [{ parent = "place:iso:CN-BJ", relation = "admin_parent" }]
+match = { country = "CN", radius_km = 60, sec_codes = ["F4"], cities = ["beijing"] }
+
+[places."place:hub:london"]
+name = "London"
+level = "hub"
+lat = 51.51
+lon = -0.13
+aliases = [{ authority = "geonames", native_id = "2643743" }]
+relations = [{ parent = "place:iso:GB-ENG", relation = "admin_parent" }]
+match = { country = "GB", radius_km = 40, sec_codes = ["X0"], cities = ["london"] }
