@@ -16,7 +16,7 @@ WORLD = "place:m49:001"
 ALL_TOPICS = "topic:*"
 PLACE_ROLES = ("subject", "issuer", "destination")
 
-_TOPIC_CLOSURE = (
+TOPIC_CLOSURE = (
     """
 topic_up(topic_id, ancestor) AS (
     SELECT topic_id, topic_id FROM topic
@@ -71,7 +71,7 @@ def _build_places(con: duckdb.DuckDBPyConnection, grain: str) -> None:
     con.execute(
         f"""
         INSERT INTO metric (scope_id, topic_id, period_start, grain, metric_id, counting, value)
-        WITH RECURSIVE {rollup_cte()}, {_TOPIC_CLOSURE},
+        WITH RECURSIVE {rollup_cte()}, {TOPIC_CLOSURE},
         scoped AS (
             -- one row per (event, scope); a scope reached through two roles counts once
             SELECT event_id, scope_id, max(weight) AS weight FROM event_scope
@@ -102,7 +102,7 @@ def _build_corridors(con: duckdb.DuckDBPyConnection, grain: str) -> None:
         f"""
         INSERT INTO metric (scope_id, topic_id, period_start, grain, metric_id, counting,
                             direction, value)
-        WITH RECURSIVE {rollup_cte()}, {_TOPIC_CLOSURE},
+        WITH RECURSIVE {rollup_cte()}, {TOPIC_CLOSURE},
         ends AS (
             SELECT s.event_id, s.scope_id, s.role, s.weight, p.kind AS level
             FROM event_scope s JOIN entity p ON p.entity_id = s.scope_id

@@ -53,6 +53,27 @@ relations = [
   { parent = "place:bloc:eu", relation = "member_of", valid_from = "1973-01-01", valid_to = "2020-01-31" },
 ]
 
+[places."place:iso:SG"]
+name = "Singapore"
+level = "country"
+lat = 1.35
+lon = 103.82
+
+[places."place:iso:CH"]
+name = "Switzerland"
+level = "country"
+lat = 46.82
+lon = 8.23
+
+[places."place:iso:IE"]
+name = "Ireland"
+level = "country"
+lat = 53.41
+lon = -8.24
+relations = [
+  { parent = "place:bloc:eu", relation = "member_of", valid_from = "1973-01-01" },
+]
+
 # Subnational
 [places."place:iso:US-CA"]
 name = "California"
@@ -68,6 +89,20 @@ lat = 42.3
 lon = -71.8
 relations = [{ parent = "place:iso:US", relation = "admin_parent" }]
 
+[places."place:iso:US-TX"]
+name = "Texas"
+level = "subnational"
+lat = 31.0
+lon = -99.9
+relations = [{ parent = "place:iso:US", relation = "admin_parent" }]
+
+[places."place:iso:US-DC"]
+name = "District of Columbia"
+level = "subnational"
+lat = 38.90
+lon = -77.04
+relations = [{ parent = "place:iso:US", relation = "admin_parent" }]
+
 [places."place:iso:CN-GD"]
 name = "Guangdong"
 level = "subnational"
@@ -80,6 +115,13 @@ name = "Beijing Municipality"
 level = "subnational"
 lat = 40.2
 lon = 116.4
+relations = [{ parent = "place:iso:CN", relation = "admin_parent" }]
+
+[places."place:iso:CN-SH"]
+name = "Shanghai Municipality"
+level = "subnational"
+lat = 31.2
+lon = 121.4
 relations = [{ parent = "place:iso:CN", relation = "admin_parent" }]
 
 # Hong Kong is a subdivision of CN since 1997-07-01. Under US export controls it has been
@@ -160,3 +202,57 @@ lon = -0.13
 aliases = [{ authority = "geonames", native_id = "2643743" }]
 relations = [{ parent = "place:iso:GB-ENG", relation = "admin_parent" }]
 match = { country = "GB", radius_km = 40, sec_codes = ["X0"], cities = ["london"] }
+
+[places."place:csa:288"]
+name = "Houston"
+level = "hub"
+lat = 29.76
+lon = -95.37
+aliases = [{ authority = "geonames", native_id = "4699066" }]
+relations = [{ parent = "place:iso:US-TX", relation = "admin_parent" }]
+match = { country = "US", radius_km = 70, sec_codes = ["TX"], cities = ["houston", "the woodlands", "sugar land", "pearland", "pasadena", "galveston", "league city", "katy", "spring", "conroe", "bellaire", "stafford", "baytown"], zip3 = ["770", "772", "773", "774", "775"] }
+
+[places."place:csa:548"]
+name = "DMV"
+level = "hub"
+lat = 39.05
+lon = -76.95
+aliases = [{ authority = "geonames", native_id = "4140963" }]
+relations = [{ parent = "place:iso:US-DC", relation = "admin_parent" }]
+match = { country = "US", radius_km = 65, sec_codes = ["DC", "MD", "VA"], cities = ["washington", "bethesda", "rockville", "gaithersburg", "silver spring", "college park", "frederick", "baltimore", "columbia", "annapolis", "arlington", "alexandria", "mclean", "tysons", "reston", "herndon", "fairfax", "vienna", "falls church", "ashburn", "chantilly"], zip3 = ["200", "202", "203", "204", "205", "207", "208", "209", "210", "211", "212", "214", "217", "220", "221", "222", "223"] }
+
+[places."place:hub:shanghai"]
+name = "Shanghai"
+level = "hub"
+lat = 31.23
+lon = 121.47
+aliases = [{ authority = "geonames", native_id = "1796236" }]
+relations = [{ parent = "place:iso:CN-SH", relation = "admin_parent" }]
+match = { country = "CN", radius_km = 55, sec_codes = ["F4"], cities = ["shanghai", "pudong", "zhangjiang"] }
+
+[places."place:hub:singapore"]
+name = "Singapore"
+level = "hub"
+lat = 1.29
+lon = 103.85
+aliases = [{ authority = "geonames", native_id = "1880252" }]
+relations = [{ parent = "place:iso:SG", relation = "admin_parent" }]
+match = { country = "SG", radius_km = 35, sec_codes = ["U0"], cities = ["singapore"] }
+
+[places."place:hub:zurich-basel"]
+name = "Zurich-Basel"
+level = "hub"
+lat = 47.46
+lon = 8.06
+aliases = [{ authority = "geonames", native_id = "2657896" }]
+relations = [{ parent = "place:iso:CH", relation = "admin_parent" }]
+match = { country = "CH", radius_km = 65, sec_codes = ["V8"], cities = ["zurich", "zürich", "basel", "zug", "schlieren", "bern", "winterthur"] }
+
+[places."place:hub:dublin"]
+name = "Dublin"
+level = "hub"
+lat = 53.35
+lon = -6.26
+aliases = [{ authority = "geonames", native_id = "2964574" }]
+relations = [{ parent = "place:iso:IE", relation = "admin_parent" }]
+match = { country = "IE", radius_km = 50, sec_codes = ["L2"], cities = ["dublin", "cork", "galway", "limerick", "athlone", "swords", "blackrock"] }

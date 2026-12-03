@@ -188,14 +188,15 @@ Rules:
 - Staleness depends on how many new events landed on the footprint since `as_of`, not on a fixed TTL.
 
 ```text
-<workspace>/
-├── store.duckdb          # entities, events, metrics, and the card, session, evidence index
-├── evidence/sha256/      # captured snapshots
-├── sessions/<id>/        # context.json, transcript.jsonl
-└── cards/<id>.md         # dig-session cards only
+$XDG_DATA_HOME/region-atlas/   # default ~/.local/share/region-atlas
+├── store.duckdb               # entities, events, metrics, and the card, session, evidence index
+├── evidence/sha256/           # captured snapshots
+├── sessions/<id>/             # context.json, transcript.jsonl
+├── cards/<id>.md              # dig-session cards only
+└── views/<slug>/              # standalone interactive HTML views
 ```
 
-The workspace is passed explicitly, as in finresearch. The index can be rebuilt from the files.
+Data lives in `$XDG_DATA_HOME/region-atlas` (`~/.local/share/region-atlas`), and credentials live in `$XDG_CONFIG_HOME/region-atlas/env` (`~/.config/region-atlas/env`). The index can be rebuilt from the files.
 
 ## AI Integration
 

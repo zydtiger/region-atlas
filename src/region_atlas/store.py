@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date
 from importlib import resources
@@ -17,7 +17,8 @@ import duckdb
 
 from region_atlas.ids import split_id
 
-WORKSPACE_DIRS = ("evidence/sha256", "sessions", "cards")
+APP_NAME = "region-atlas"
+WORKSPACE_DIRS = ("evidence/sha256", "sessions", "cards", "views")
 ROLLUP_RELATIONS = ("admin_parent", "member_of")
 
 
@@ -25,26 +26,45 @@ class WorkspaceError(Exception):
     pass
 
 
+def _xdg_dir(var: str, fallback: str, environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    raw = env.get(var, "")
+    # The XDG specification requires ignoring relative values.
+    if raw and Path(raw).is_absolute():
+        return Path(raw) / APP_NAME
+    return Path.home() / fallback / APP_NAME
+
+
+def data_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Data directory under an absolute XDG_DATA_HOME, else ~/.local/share/region-atlas."""
+    return _xdg_dir("XDG_DATA_HOME", ".local/share", environ)
+
+
+def config_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Config directory under an absolute XDG_CONFIG_HOME, else ~/.config/region-atlas."""
+    return _xdg_dir("XDG_CONFIG_HOME", ".config", environ)
+
+
 def store_path(workspace: Path) -> Path:
     return workspace / "store.duckdb"
 
 
-def env_path(workspace: Path) -> Path:
-    return workspace / "env"
+def default_env_path(environ: Mapping[str, str] | None = None) -> Path:
+    return config_dir(environ) / "env"
 
 
-def load_env(workspace: Path) -> None:
-    """Read `KEY=VALUE` lines from `<workspace>/env`; variables already set win."""
-    path = env_path(workspace)
-    if not path.exists():
+def load_env(path: Path | None = None) -> None:
+    """Read `KEY=VALUE` lines from `$XDG_CONFIG_HOME/region-atlas/env`; variables already set win."""
+    env_file = default_env_path() if path is None else path
+    if not env_file.exists():
         return
-    for n, raw in enumerate(path.read_text().splitlines(), 1):
+    for n, raw in enumerate(env_file.read_text().splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.removeprefix("export ").partition("=")
         if not sep or not key.strip().isidentifier():
-            raise WorkspaceError(f"{path}:{n}: expected KEY=VALUE")
+            raise WorkspaceError(f"{env_file}:{n}: expected KEY=VALUE")
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -60,7 +80,7 @@ def registry(name: str) -> dict[str, Any]:
 def connect(workspace: Path, *, read_only: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
     path = store_path(workspace)
     if not path.exists():
-        raise WorkspaceError(f"no store at {path}; run `region-atlas --workspace {workspace} init`")
+        raise WorkspaceError(f"no store at {path}; run `region-atlas init`")
     con = duckdb.connect(str(path), read_only=read_only)
     try:
         yield con

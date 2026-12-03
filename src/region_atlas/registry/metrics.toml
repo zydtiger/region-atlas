@@ -34,35 +34,45 @@ scope_kind = "place"
 version = 1
 description = "Grant dollars awarded to institutions in the place"
 
-[metrics.offerings]
-event_types = ["round.closed", "fund.closed"]
-unit = "offerings"
+[metrics.rounds]
+event_types = ["round.closed"]
+unit = "rounds"
 derivations = ["source"]
 sources = ["sec-form-d"]
 aggregate = "count"
 scope_kind = "place"
-version = 1
-description = "Reported securities offerings (Form D) by issuers headquartered in the place"
+version = 2
+description = "Company rounds (Form D, operating companies only) by issuers headquartered in the place"
 
-[metrics.capital_raised]
-event_types = ["round.closed", "fund.closed"]
+[metrics.round_usd]
+event_types = ["round.closed"]
+unit = "USD"
+derivations = ["source"]
+sources = ["sec-form-d"]
+aggregate = "sum_value_usd"
+scope_kind = "place"
+version = 2
+description = "Amount sold in company rounds by issuers headquartered in the place"
+
+[metrics.fund_usd]
+event_types = ["fund.closed"]
 unit = "USD"
 derivations = ["source"]
 sources = ["sec-form-d"]
 aggregate = "sum_value_usd"
 scope_kind = "place"
 version = 1
-description = "Amount sold in reported offerings by issuers headquartered in the place"
+description = "Amount sold by pooled funds and financial vehicles (trusts, insurance separate accounts) in the place"
 
 [metrics.capital_flow]
-event_types = ["round.closed", "fund.closed"]
-unit = "offerings"
+event_types = ["round.closed"]
+unit = "rounds"
 derivations = ["source"]
 sources = ["sec-form-d"]
 aggregate = "count"
 scope_kind = "corridor"
-version = 1
-description = "Offerings whose origin and destination places lie at the two ends of a corridor"
+version = 2
+description = "Company rounds whose origin and destination places lie at the two ends of a corridor"
 
 [metrics.talent_flow]
 event_types = ["person.moved"]
@@ -72,7 +82,7 @@ sources = ["openalex-authors"]
 aggregate = "count"
 scope_kind = "corridor"
 version = 1
-description = "Researchers whose primary affiliation moved from one end of a corridor to the other"
+description = "Researchers listed at one end of a corridor in one observed year who, in the next observed year, are no longer listed there and are listed at the other end (all affiliations OpenAlex records for the year, not only the primary one)"
 
 [metrics.policy_actions]
 event_types = ["instrument.stage_changed", "listing.added"]

@@ -54,8 +54,16 @@ def test_init_is_idempotent(workspace: Path) -> None:
     assert again["event_type"] == 8
     with connect(workspace) as con:
         hubs = con.execute("SELECT count(*) FROM entity WHERE kind = 'hub'").fetchone()
-        assert hubs == (6,)
+        assert hubs == (12,)
         assert lookup_alias(con, "iso", "HK") == "place:iso:CN-HK"
+        _add_event(con, "e:dublin-2026", date(2026, 6, 1), {"place:hub:dublin": 1.0})
+        _add_event(con, "e:houston-2026", date(2026, 6, 1), {"place:csa:288": 1.0})
+        _add_event(con, "e:dmv-2026", date(2026, 6, 1), {"place:csa:548": 1.0})
+        _add_event(con, "e:shanghai-2026", date(2026, 6, 1), {"place:hub:shanghai": 1.0})
+        assert "place:bloc:eu" in _scopes(con, "e:dublin-2026")
+        assert "place:iso:US" in _scopes(con, "e:houston-2026")
+        assert "place:iso:US" in _scopes(con, "e:dmv-2026")
+        assert "place:iso:CN" in _scopes(con, "e:shanghai-2026")
 
 
 def test_merge_writes_redirect_and_moves_aliases(workspace: Path) -> None:
@@ -142,25 +150,31 @@ def test_rollup_counts_a_place_and_its_descendant_once(workspace: Path) -> None:
         assert _scopes(con, "e:rule")["place:iso:CN"] == pytest.approx(1.0)
 
 
-def test_load_env_reads_workspace_file_without_overriding(
+def test_load_env_reads_config_file_without_overriding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import os
 
-    from region_atlas.store import WorkspaceError, load_env
+    from region_atlas.store import WorkspaceError, data_dir, default_env_path, load_env
+
+    # Relative XDG values are ignored per the XDG Base Directory specification.
+    assert data_dir({"XDG_DATA_HOME": "relative/path"}) == Path.home() / ".local/share/region-atlas"
+    assert data_dir({"XDG_DATA_HOME": "/tmp/xdg"}) == Path("/tmp/xdg/region-atlas")
 
     monkeypatch.delenv("RA_TEST_A", raising=False)
     monkeypatch.delenv("RA_TEST_C", raising=False)
     monkeypatch.setenv("RA_TEST_B", "from-shell")
-    (tmp_path / "env").write_text(
+    env_file = default_env_path()
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(
         '# credentials\nRA_TEST_A="a b@c.d"\nexport RA_TEST_C=k\nRA_TEST_B=from-file\n\n'
     )
-    load_env(tmp_path)
+    load_env()
     assert (os.environ["RA_TEST_A"], os.environ["RA_TEST_B"], os.environ["RA_TEST_C"]) == (
         "a b@c.d",
         "from-shell",
         "k",
     )
-    (tmp_path / "env").write_text("not a pair\n")
+    env_file.write_text("not a pair\n")
     with pytest.raises(WorkspaceError, match=":1:"):
-        load_env(tmp_path)
+        load_env()

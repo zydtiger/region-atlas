@@ -4,13 +4,15 @@
 
 - This repository owns the `region-atlas` package and CLI: ingest jobs, the DuckDB store, the
   metric build, the local map server, and the dig-session broker.
-- Workspaces live outside the repository. Every command takes an explicit `--workspace PATH`;
-  do not add workspace discovery, user configuration, or home-directory fallbacks.
+- Data lives in `$XDG_DATA_HOME/region-atlas` (`~/.local/share/region-atlas`), and ingest
+  credentials live in `$XDG_CONFIG_HOME/region-atlas/env` (`~/.config/region-atlas/env`). CLI
+  commands use those XDG locations directly without a `--workspace` flag; tests isolate state
+  through `XDG_DATA_HOME` and `XDG_CONFIG_HOME`.
 - `papers-cli`, `research-digest`, `social-digest`, and `finresearch` are consumed at their
   artifact boundary only. Never modify them, and never parse or index the Obsidian vault: vault
   content reaches the store only as private cards from a dig session.
 - Keep personal paths, contact details, and credentials out of tracked files. Ingest jobs send no
-  contact details; `OPENALEX_API_KEY` is read from the environment when set.
+  contact details; `OPENALEX_API_KEY` and `SEC_USER_AGENT` are read from `$XDG_CONFIG_HOME/region-atlas/env` or the environment when set.
 
 ## Layout
 

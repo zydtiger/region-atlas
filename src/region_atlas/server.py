@@ -36,7 +36,7 @@ def parse_view(query: dict[str, list[str]], con: duckdb.DuckDBPyConnection) -> a
     layer = one("layer", "research") or "research"
     if layer not in api.LAYERS:
         raise ValueError(f"unknown layer: {layer}")
-    defaults = api.meta(con)["default_window"]
+    defaults = api.layer_windows(con)[layer]
     bbox = tuple(float(x) for x in (one("bbox") or "-180,-85,180,85").split(","))
     if len(bbox) != 4:
         raise ValueError("bbox needs west,south,east,north")
@@ -47,6 +47,7 @@ def parse_view(query: dict[str, list[str]], con: duckdb.DuckDBPyConnection) -> a
         topic=one("topic") or api.ALL_TOPICS,
         zoom=float(one("zoom") or 2),
         bbox=bbox,  # type: ignore[arg-type]
+        bloc=one("bloc") or None,
     )
 
 
@@ -77,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
             handler(self, body)
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:  # malformed body: answer, never drop
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -102,6 +103,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_static("index.html")
             if url.path.startswith("/static/"):
                 return self.send_static(url.path.removeprefix("/static/"))
+            if url.path.startswith("/views/"):
+                return self.send_view(url.path.removeprefix("/views/"))
             route = self.routes.get(url.path)
             if route is None:
                 return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -126,6 +129,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_view(self, raw_slug: str) -> None:
+        slug = raw_slug.removesuffix("/")
+        if not dig.SLUG_RE.match(slug):
+            return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+        views_root = (self.app.workspace / "views").resolve()
+        target = (views_root / slug / "index.html").resolve()
+        if not target.is_relative_to(views_root) or not target.is_file():
+            return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        # Opaque sandbox origin: interactive scripts and CDN styles run, while same-origin
+        # access to `/api/*` on the parent localhost server is blocked.
+        self.send_header(
+            "Content-Security-Policy",
+            "sandbox allow-scripts allow-downloads; default-src 'self' https: data: blob: 'unsafe-inline'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
 
 def post(path: str) -> Callable[[Callable[[Handler, dict[str, Any]], None]], Any]:
     def register(fn: Callable[[Handler, dict[str, Any]], None]) -> Any:
@@ -146,7 +173,14 @@ def route(path: str) -> Callable[[Callable[[Handler, dict[str, list[str]]], None
 @route("/api/meta")
 def get_meta(handler: Handler, query: dict[str, list[str]]) -> None:
     with handler.app.db() as con:
-        handler.send_json({**api.meta(con), "places": api.places(con)})
+        # Ancestors let the page narrow the stream to a clicked country and the hubs inside it.
+        places = [
+            {**p, "ancestors": sorted(api.ancestors(con, [p["place_id"]], date.today()))}
+            for p in api.places(con)
+        ]
+        handler.send_json(
+            {**api.meta(con), "places": places, "vault": handler.app.vault is not None}
+        )
 
 
 @route("/api/map")
@@ -158,7 +192,62 @@ def get_map(handler: Handler, query: dict[str, list[str]]) -> None:
 @route("/api/cards")
 def get_cards(handler: Handler, query: dict[str, list[str]]) -> None:
     with handler.app.db() as con:
-        handler.send_json({"cards": api.cards(con, parse_view(query, con))})
+        view = parse_view(query, con)
+        handler.send_json(
+            {
+                "cards": api.cards(con, view),
+                "unplaced": api.unplaced_cards(con, view, limit=0)["count"],
+            }
+        )
+
+
+@route("/api/unplaced")
+def get_unplaced(handler: Handler, query: dict[str, list[str]]) -> None:
+    q = query.get("q", [""])[0].strip()[:200]
+    with handler.app.db() as con:
+        handler.send_json(api.unplaced_cards(con, parse_view(query, con), q))
+
+
+def _scope(query: dict[str, list[str]]) -> api.Scope:
+    def one(key: str) -> str | None:
+        return query.get(key, [""])[0] or None
+
+    return api.Scope(
+        place=one("place"), corridor=one("corridor"), metric=one("metric"), entity=one("entity")
+    )
+
+
+@route("/api/events")
+def get_events(handler: Handler, query: dict[str, list[str]]) -> None:
+    def day(key: str) -> date | None:
+        value = query.get(key, [""])[0]
+        return date.fromisoformat(value) if value else None
+
+    with handler.app.db() as con:
+        handler.send_json(
+            api.events(
+                con,
+                parse_view(query, con),
+                _scope(query),
+                start=day("from"),
+                end=day("to"),
+                offset=max(0, int(query.get("offset", ["0"])[0])),
+                limit=min(200, max(1, int(query.get("limit", ["50"])[0]))),
+            )
+        )
+
+
+@route("/api/profile")
+def get_profile(handler: Handler, query: dict[str, list[str]]) -> None:
+    with handler.app.db() as con:
+        handler.send_json(api.profile(con, parse_view(query, con), query["place"][0]))
+
+
+@route("/api/sessions")
+def get_sessions(handler: Handler, query: dict[str, list[str]]) -> None:
+    q = query.get("q", [""])[0].strip()[:200]
+    with handler.app.db() as con:
+        handler.send_json(api.sessions(con, q))
 
 
 @route("/api/card-body")
@@ -174,6 +263,11 @@ def get_card_body(handler: Handler, query: dict[str, list[str]]) -> None:
     handler.send_json({"card_id": card_id, "markdown": path.read_text()})
 
 
+@route("/api/timeline")
+def get_timeline(handler: Handler, query: dict[str, list[str]]) -> None:
+    handler.send_json(dig.card_timeline(handler.app, query["card_id"][0]))
+
+
 @post("/api/dig/lookup")
 def post_lookup(handler: Handler, body: dict[str, Any]) -> None:
     trigger = dig.Trigger.from_json(body)
@@ -182,7 +276,7 @@ def post_lookup(handler: Handler, body: dict[str, Any]) -> None:
 
 @post("/api/dig")
 def post_dig(handler: Handler, body: dict[str, Any]) -> None:
-    """Stream a dig session as server-sent events: progress, card, error."""
+    """Stream a dig session as server-sent events: step, text, summary, card, error."""
     trigger = dig.Trigger.from_json(body["trigger"])
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")

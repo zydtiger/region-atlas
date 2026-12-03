@@ -3,10 +3,34 @@
 const LAYER_COLORS = {
   research: "#1f6feb", capital: "#b5651d", talent: "#2e8b57", policy: "#8e44ad", opinion: "#c0392b",
 };
-const state = { layer: "research", topic: "topic:*", start: null, end: null, places: [], cards: [], digs: [] };
+const state = {
+  layer: "research", topic: "topic:*", bloc: "", start: null, end: null, places: [], cards: [], digs: [],
+  windows: {}, touched: false, unplaced: 0, unplacedOpen: false, unplacedQuery: "",
+  sessionsOpen: false, sessionsQuery: "", sessions: [],
+  open: new Set(), closed: new Set(),
+  focus: null, // { ids, label, corridor? }: the clicked place or corridor the stream is narrowed to
+  profile: null, // { key, data } for a focused place
+  drill: {}, // events behind a number, by key: { scope, period, data, loading }
+  offline: false,
+};
+const FOCUS_COLOR = "#0b57d0";
+const METRIC_LABELS = { papers: "papers", round_usd: "USD raised in company rounds (funds and vehicles excluded)" };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const fmt = (v) => (Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(1) + "M" : Math.abs(v) >= 1e4 ? (v / 1e3).toFixed(0) + "k" : Number.isInteger(v) ? String(v) : v.toFixed(1));
+// Circle radius and arc width scale with the value relative to the largest one in the view.
+const R_MIN = 4, R_MAX = 30, ARC_MIN = 1.5, ARC_MAX = 8;
+const radiusFor = (r) => R_MIN + (R_MAX - R_MIN) * r;
+// Large numbers take the largest of k, M, B, T that keeps them at 1 or more: 109.4B, not 109444.2M.
+// [threshold, divisor, suffix]; thousands start at 10k so small counts stay exact.
+const SCALES = [[1e12, 1e12, "T"], [1e9, 1e9, "B"], [1e6, 1e6, "M"], [1e4, 1e3, "k"]];
+const fmt = (v) => {
+  const scale = SCALES.find(([t]) => Math.abs(v) >= t);
+  if (scale) {
+    const x = v / scale[1];
+    return (Math.abs(x) >= 100 || scale[2] === "k" ? x.toFixed(0) : x.toFixed(1).replace(/\.0$/, "")) + scale[2];
+  }
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+};
 
 const map = new maplibregl.Map({
   container: "map",
@@ -39,69 +63,158 @@ const fc = (features) => ({ type: "FeatureCollection", features });
 
 // ---------- map layers ----------
 map.on("load", () => {
-  for (const id of ["corridors", "places", "institutions", "highlight-lines", "highlight-points"]) {
+  for (const id of ["corridors", "places", "institutions", "highlight-lines", "highlight-points", "focus-lines", "focus-points"]) {
     map.addSource(id, { type: "geojson", data: fc([]) });
   }
   map.addLayer({ id: "corridors", type: "line", source: "corridors", layout: { "line-cap": "round" },
-    paint: { "line-color": ["get", "color"], "line-opacity": 0.55, "line-width": ["interpolate", ["linear"], ["get", "value"], 0, 1.5, 50, 8] } });
+    paint: { "line-color": ["get", "color"], "line-opacity": 0.55, "line-width": ["interpolate", ["linear"], ["get", "w"], 0, ARC_MIN, 1, ARC_MAX] } });
   map.addLayer({ id: "institutions", type: "circle", source: "institutions",
     paint: { "circle-color": "#5b6770", "circle-opacity": 0.65, "circle-stroke-color": "#fff", "circle-stroke-width": 1,
       "circle-radius": ["interpolate", ["linear"], ["sqrt", ["get", "works"]], 0, 2.5, 30, 14] } });
   map.addLayer({ id: "places", type: "circle", source: "places",
-    paint: { "circle-color": ["get", "color"], "circle-opacity": 0.55, "circle-stroke-color": ["get", "color"], "circle-stroke-width": 1.5,
-      "circle-radius": ["interpolate", ["linear"], ["sqrt", ["get", "value"]], 0, 5, 10, 14, 40, 34] } });
+    paint: { "circle-color": ["get", "color"], "circle-opacity": 0.55,
+      "circle-stroke-color": ["case", ["get", "in_bloc"], "#1d2327", ["get", "color"]],
+      "circle-stroke-width": ["case", ["get", "in_bloc"], 3.5, 1.5],
+      "circle-radius": ["interpolate", ["linear"], ["get", "r"], 0, R_MIN, 1, R_MAX] } });
   map.addLayer({ id: "place-labels", type: "symbol", source: "places",
     layout: { "text-field": ["get", "name"], "text-size": 12, "text-offset": [0, 1.4], "text-anchor": "top", "text-font": ["Noto Sans Regular"] },
     paint: { "text-color": "#1d2327", "text-halo-color": "#fff", "text-halo-width": 1.2 } });
   map.addLayer({ id: "highlight-lines", type: "line", source: "highlight-lines", paint: { "line-color": "#f59e0b", "line-width": 5, "line-opacity": 0.9 } });
   map.addLayer({ id: "highlight-points", type: "circle", source: "highlight-points",
     paint: { "circle-radius": 13, "circle-color": "rgba(0,0,0,0)", "circle-stroke-color": "#f59e0b", "circle-stroke-width": 4 } });
+  // The selection persists (blue, double ring) and is distinct from the amber hover highlight.
+  map.addLayer({ id: "focus-lines", type: "line", source: "focus-lines", layout: { "line-cap": "round" },
+    paint: { "line-color": FOCUS_COLOR, "line-width": 4, "line-dasharray": [2, 1.2] } });
+  map.addLayer({ id: "focus-points", type: "circle", source: "focus-points",
+    paint: { "circle-radius": ["+", ["get", "radius"], 5], "circle-color": "rgba(0,0,0,0)", "circle-stroke-color": FOCUS_COLOR, "circle-stroke-width": 2.5 } });
 
   for (const layer of ["places", "corridors", "institutions"]) {
     map.on("mouseenter", layer, () => (map.getCanvas().style.cursor = "pointer"));
     map.on("mouseleave", layer, () => (map.getCanvas().style.cursor = ""));
   }
   map.on("click", "places", (e) => placePopup(e.features[0].properties, e.lngLat));
+  // A click on empty map clears the selection.
+  map.on("click", (e) => {
+    const hit = map.queryRenderedFeatures(e.point, { layers: ["places", "corridors", "institutions"] });
+    if (!hit.length && state.focus) clearFocus();
+  });
   map.on("click", "corridors", (e) => corridorPopup(e.features[0].properties, e.lngLat));
   map.on("click", "institutions", (e) => {
     const p = e.features[0].properties;
     new maplibregl.Popup().setLngLat(e.lngLat).setHTML(`<div class="popup"><h4>${esc(p.name)}</h4><div class="meta">${p.works} works in window</div></div>`).addTo(map);
   });
-  map.fitBounds([[-125, 18], [120, 56]], { padding: 20, duration: 0 });
+  const saved = readHash();
+  if (saved.c) map.jumpTo({ center: [saved.c[0], saved.c[1]], zoom: saved.c[2] });
+  else map.fitBounds([[-125, 18], [120, 56]], { padding: 20, duration: 0 });
   map.on("moveend", refresh);
-  boot();
+  boot(saved);
 });
 
-async function boot() {
+async function boot(saved) {
   const meta = await (await fetch("/api/meta")).json();
   state.places = meta.places;
-  state.start = meta.default_window.start;
-  state.end = meta.default_window.end;
-  $("start").value = state.start;
-  $("end").value = state.end;
-  $("layers").innerHTML = meta.layers.map((l) => `<button type="button" data-layer="${l}" aria-pressed="${l === state.layer}">${l}</button>`).join("");
+  state.windows = meta.layer_windows;
+  state.vault = meta.vault;
+  $("vault").textContent = meta.vault ? "notes vault attached" : "no notes vault";
+  $("vault").className = "vault " + (meta.vault ? "on" : "off");
+  $("vault").title = meta.vault ? "Dig sessions can read your notes (read-only)." : "serve was started without --vault: dig sessions cannot read your notes.";
+  $("bloc").innerHTML = `<option value="">none</option>` + meta.blocs.map((b) => `<option value="${esc(b.place_id)}">${esc(b.name)}</option>`).join("");
+  $("bloc").onchange = () => { state.bloc = $("bloc").value; refresh(); };
+  $("layers").innerHTML = meta.layers.map((l) => `<button type="button" data-layer="${l}">${l}</button>`).join("");
   $("layers").onclick = (e) => {
     const l = e.target.dataset.layer;
     if (!l) return;
-    state.layer = l;
-    for (const b of $("layers").children) b.setAttribute("aria-pressed", b.dataset.layer === l);
+    setLayer(l);
     refresh();
   };
   $("topic").innerHTML = meta.topics.map((t) => {
     const depth = t.topic_id === "topic:*" ? 0 : t.topic_id.split(".").length;
-    return `<option value="${esc(t.topic_id)}">${"  ".repeat(depth)}${esc(t.label)}</option>`;
+    return `<option value="${esc(t.topic_id)}">${"  ".repeat(depth)}${esc(t.label)}</option>`;
   }).join("");
   $("topic").onchange = () => { state.topic = $("topic").value; refresh(); };
-  $("start").onchange = () => { state.start = $("start").value; refresh(); };
-  $("end").onchange = () => { state.end = $("end").value; refresh(); };
+  $("start").onchange = () => { state.start = $("start").value; state.touched = true; refresh(); };
+  $("end").onchange = () => { state.end = $("end").value; state.touched = true; refresh(); };
+  $("presets").onclick = (e) => {
+    const preset = e.target.dataset.preset;
+    if (!preset) return;
+    const w = state.windows[state.layer];
+    if (preset === "all") {
+      if (!w.first) return;
+      setWindow({ start: w.first, end: w.last });
+    } else {
+      const end = new Date(w.end + "T00:00:00Z");
+      const start = new Date(end);
+      start.setUTCDate(start.getUTCDate() - { "4w": 28, "12w": 84, "1y": 365 }[preset] + 1);
+      setWindow({ start: isoDay(start), end: w.end });
+    }
+    state.touched = true;
+    refresh();
+  };
+  $("sessions-toggle").onclick = openSessions;
+  // Restore the view from the URL: layer, topic, bloc, window, focus.
+  setLayer(meta.layers.includes(saved.layer) ? saved.layer : state.layer);
+  if (meta.topics.some((t) => t.topic_id === saved.topic)) state.topic = $("topic").value = saved.topic;
+  if (meta.blocs.some((b) => b.place_id === saved.bloc)) state.bloc = $("bloc").value = saved.bloc;
+  if (saved.start && saved.end) { setWindow({ start: saved.start, end: saved.end }); state.touched = true; }
+  if (saved.focus) {
+    const ids = saved.focus.filter((id) => state.places.some((p) => p.place_id === id));
+    if (ids.length) state.focus = { ids, label: focusLabel(ids, saved.corridor), corridor: saved.corridor || null };
+  }
   refresh();
+}
+
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const placeName = (id) => state.places.find((p) => p.place_id === id)?.name || id;
+const focusLabel = (ids, corridor) => ids.map(placeName).join(corridor ? " ↔ " : " · ");
+
+function setLayer(l) {
+  state.layer = l;
+  // Until the user picks dates, each layer opens on the window that fits its data.
+  if (!state.touched) setWindow(state.windows[l]);
+  state.unplacedOpen = false;
+  for (const b of $("layers").children) b.setAttribute("aria-pressed", b.dataset.layer === l);
+}
+
+// ---------- URL state ----------
+function readHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const c = (h.get("c") || "").split(",").map(Number);
+  return {
+    layer: h.get("layer"), topic: h.get("topic"), bloc: h.get("bloc"), start: h.get("start"), end: h.get("end"),
+    c: c.length === 3 && c.every(Number.isFinite) ? c : null,
+    focus: h.get("focus") ? h.get("focus").split(",") : null, corridor: h.get("corridor"),
+  };
+}
+
+function writeHash() {
+  const c = map.getCenter();
+  const h = new URLSearchParams({ layer: state.layer, topic: state.topic });
+  if (state.bloc) h.set("bloc", state.bloc);
+  if (state.touched) { h.set("start", state.start); h.set("end", state.end); }
+  h.set("c", [c.lng.toFixed(3), c.lat.toFixed(3), map.getZoom().toFixed(2)].join(","));
+  if (state.focus) {
+    h.set("focus", state.focus.ids.join(","));
+    if (state.focus.corridor) h.set("corridor", state.focus.corridor);
+  }
+  history.replaceState(null, "", "#" + h.toString());
+}
+
+function setWindow(w) {
+  state.start = w.start;
+  state.end = w.end;
+  $("start").value = state.start;
+  $("end").value = state.end;
 }
 
 function viewParams() {
   const b = map.getBounds();
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const bbox = [clamp(b.getWest(), -180, 180), clamp(b.getSouth(), -85, 85), clamp(b.getEast(), -180, 180), clamp(b.getNorth(), -85, 85)];
-  return new URLSearchParams({ layer: state.layer, topic: state.topic, start: state.start, end: state.end, zoom: map.getZoom().toFixed(2), bbox: bbox.map((v) => v.toFixed(3)).join(",") });
+  // Panned across the antimeridian, MapLibre reports longitudes beyond ±180. Wrap them; a box
+  // with west > east is one that crosses the antimeridian, which the server understands.
+  const wrap = (v) => ((((v + 180) % 360) + 360) % 360) - 180;
+  const [west, east] = b.getEast() - b.getWest() >= 360 ? [-180, 180] : [wrap(b.getWest()), wrap(b.getEast())];
+  const bbox = [west, clamp(b.getSouth(), -85, 85), east, clamp(b.getNorth(), -85, 85)];
+  return new URLSearchParams({ layer: state.layer, topic: state.topic, bloc: state.bloc, start: state.start, end: state.end, zoom: map.getZoom().toFixed(2), bbox: bbox.map((v) => v.toFixed(3)).join(",") });
 }
 
 let refreshToken = 0;
@@ -109,35 +222,116 @@ async function refresh() {
   if (!state.start) return;
   const token = ++refreshToken;
   const params = viewParams();
-  const [mapData, cardData] = await Promise.all([
-    fetch(`/api/map?${params}`).then((r) => r.json()),
-    fetch(`/api/cards?${params}`).then((r) => r.json()),
-  ]);
+  $("stream-head").classList.add("loading");
+  let mapData, cardData;
+  try {
+    [mapData, cardData] = await Promise.all([
+      fetch(`/api/map?${params}`).then((r) => (r.ok ? r.json() : Promise.reject(r))),
+      fetch(`/api/cards?${params}`).then((r) => (r.ok ? r.json() : Promise.reject(r))),
+    ]);
+  } catch (err) {
+    // A stopped server must not leave the last view on screen looking current; the notice
+    // stays until a refresh succeeds.
+    if (token === refreshToken) { state.offline = true; $("stream-head").classList.remove("loading"); renderStream(); }
+    return;
+  }
   if (token !== refreshToken) return;
+  state.offline = false;
+  $("stream-head").classList.remove("loading");
   const color = LAYER_COLORS[state.layer];
-  map.getSource("places").setData(fc(mapData.places.map((p) => point(p, { color }))));
+  const maxPlace = Math.max(0, ...mapData.places.map((p) => p.value));
+  const maxArc = Math.max(0, ...mapData.corridors.map((c) => c.value));
+  map.getSource("places").setData(fc(mapData.places.map((p) => point(p, { color, r: maxPlace ? Math.sqrt(p.value / maxPlace) : 0 }))));
   map.getSource("corridors").setData(fc(mapData.corridors.map((c) => ({
     type: "Feature", geometry: { type: "LineString", coordinates: arc(c.a, c.b) },
-    properties: { corridor_id: c.corridor_id, value: c.value, color, a: c.a.name, b: c.b.name, a_id: c.a.place_id, b_id: c.b.place_id, directions: JSON.stringify(c.directions) },
+    properties: { corridor_id: c.corridor_id, value: c.value, w: maxArc ? c.value / maxArc : 0, color, a: c.a.name, b: c.b.name, a_id: c.a.place_id, b_id: c.b.place_id, directions: JSON.stringify(c.directions) },
   }))));
   map.getSource("institutions").setData(fc(mapData.institutions.map((i) => point(i))));
-  const metric = mapData.places[0]?.metric;
-  $("legend").innerHTML = `<b>${esc(state.layer)}</b> · ${esc(mapData.level)} level<br>` +
-    (metric ? `circle area: ${esc(metric)} (fractional) in window<br>` : "") +
-    (mapData.corridors.length ? `arcs: ${mapData.corridors.length} corridors with flows<br>` : "") +
-    (mapData.institutions.length ? `grey points: ${mapData.institutions.length} institutions` : "");
+  state.mapPlaces = mapData.places;
+  legend(mapData, maxPlace, maxArc);
+  // The selection lasts while its places are drawn at this zoom level.
+  if (state.focus && !state.focus.ids.every((id) => mapData.places.some((p) => p.place_id === id))) {
+    state.focus = null;
+  }
+  drawFocus();
+  writeHash();
   state.cards = cardData.cards;
+  state.unplaced = cardData.unplaced;
+  for (const d of Object.values(state.drill)) d.data = null; // reload what is open, for the new view
+  if (state.unplacedOpen) await loadUnplaced();
+  if (state.sessionsOpen) await loadSessions();
+  await loadProfile();
   renderStream();
 }
 
+// Two or three round reference values below the largest one.
+function niceRefs(max, n) {
+  if (!(max > 0)) return [];
+  const out = [];
+  for (const f of [1, 0.25, 0.05].slice(0, n)) {
+    const v = max * f, k = 10 ** Math.floor(Math.log10(v)), m = v / k;
+    const nice = (m >= 5 ? 5 : m >= 2 ? 2 : 1) * k;
+    if (!out.includes(nice)) out.push(nice);
+  }
+  return out;
+}
+
+function legend(mapData, maxPlace, maxArc) {
+  const metric = mapData.places[0]?.metric;
+  const blocName = state.bloc ? $("bloc").selectedOptions[0].text : "";
+  const color = LAYER_COLORS[state.layer];
+  const circles = metric ? niceRefs(maxPlace, 3) : [];
+  const size = 2 * R_MAX + 4;
+  const circleKey = circles.length ? `<div class="key"><svg width="${size}" height="${size}" aria-hidden="true">${circles.map((v) => {
+    const r = radiusFor(Math.sqrt(v / maxPlace));
+    return `<circle cx="${size / 2}" cy="${size - 2 - r}" r="${r}" fill="none" stroke="${color}" stroke-width="1.2"/>`;
+  }).join("")}</svg><div>${circles.map((v) => `<div>${fmt(v)}</div>`).join("")}</div></div>` : "";
+  const arcs = mapData.corridors.length ? niceRefs(maxArc, 2) : [];
+  const arcKey = arcs.length ? `<div class="key arcs">${arcs.map((v) => `<span><svg width="36" height="10" aria-hidden="true"><line x1="2" x2="34" y1="5" y2="5" stroke="${color}" stroke-opacity="0.6" stroke-linecap="round" stroke-width="${ARC_MIN + (ARC_MAX - ARC_MIN) * v / maxArc}"/></svg>${fmt(v)}</span>`).join("")}</div>` : "";
+  $("legend").innerHTML = `<b>${esc(state.layer)}</b> · ${esc(mapData.level)} level<br>` +
+    (metric ? `circle area: ${esc(METRIC_LABELS[metric] || metric)} in window${circleKey}` : "") +
+    (mapData.corridors.length ? `arcs: ${mapData.corridors.length} corridors, width by ${esc(mapData.corridors[0].metric.replace("_", " "))}${arcKey}` : "") +
+    (blocName ? `dark ring: ${mapData.places.filter((p) => p.in_bloc).length} members of ${esc(blocName)} at this level<br>` : "") +
+    (state.focus ? `<span style="color:${FOCUS_COLOR}">blue ring: selected</span><br>` : "") +
+    (mapData.institutions.length ? `grey points: ${mapData.institutions.length} institutions` : "");
+}
+
+function drawFocus() {
+  if (!map.getSource("focus-points")) return;
+  const f = state.focus;
+  const drawn = f ? f.ids.map((id) => (state.mapPlaces || []).find((p) => p.place_id === id)).filter(Boolean) : [];
+  const maxPlace = Math.max(0, ...(state.mapPlaces || []).map((p) => p.value));
+  map.getSource("focus-points").setData(fc(drawn.map((p) => point(p, { radius: radiusFor(maxPlace ? Math.sqrt(p.value / maxPlace) : 0) }))));
+  map.getSource("focus-lines").setData(fc(f?.corridor && drawn.length === 2
+    ? [{ type: "Feature", geometry: { type: "LineString", coordinates: arc(drawn[0], drawn[1]) }, properties: {} }] : []));
+}
+
 // ---------- card stream ----------
-function sparkline(series) {
+const GRAIN_NAMES = { week: "weekly", month: "monthly", quarter: "quarterly", year: "yearly" };
+
+function periodLabel(period, grain) {
+  if (grain === "year") return period.slice(0, 4);
+  if (grain === "quarter") return `${period.slice(0, 4)} Q${Math.floor((+period.slice(5, 7) - 1) / 3) + 1}`;
+  if (grain === "month") return period.slice(0, 7);
+  return period;
+}
+
+function periodEnd(period, grain) {
+  const d = new Date(period + "T00:00:00Z");
+  if (grain === "week") d.setUTCDate(d.getUTCDate() + 6);
+  else { d.setUTCMonth(d.getUTCMonth() + { month: 1, quarter: 3, year: 12 }[grain]); d.setUTCDate(d.getUTCDate() - 1); }
+  return isoDay(d);
+}
+
+// Points are buttons when `drillKey` is given: clicking one narrows the card's event list to it.
+function sparkline(series, drillKey) {
   const w = 160, h = 36, n = series.length;
   if (!n) return "";
+  const grain = series[0].grain || "week";
   const max = Math.max(1e-9, ...series.map((p) => p.value ?? 0));
-  const x = (i) => (n === 1 ? w / 2 : (i / (n - 1)) * (w - 4) + 2);
+  const x = (i) => (n === 1 ? w / 2 : (i / (n - 1)) * (w - 8) + 4);
   const y = (v) => h - 3 - (v / max) * (h - 8);
-  // Weeks no ingest job covered (value null) break the line instead of reading as zero.
+  // Periods no ingest job covered (value null) break the line instead of reading as zero.
   let line = "", pen = "M";
   series.forEach((p, i) => {
     if (p.value == null) { pen = "M"; return; }
@@ -145,12 +339,28 @@ function sparkline(series) {
     pen = "L";
   });
   const gaps = series.map((p, i) => (p.gap ? `<rect x="${(x(i) - 3).toFixed(1)}" y="0" width="6" height="${h}" fill="#fdf0dc"/>`
-    : p.value == null ? `<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${h - 6}" y2="${h}" stroke="#c9ccc8" stroke-width="1.5"><title>${p.period}: not ingested</title></line>` : "")).join("");
-  const dots = series.filter((p) => p.value != null).map((p) => {
-    const i = series.indexOf(p);
-    return `<circle cx="${x(i).toFixed(1)}" cy="${y(p.value).toFixed(1)}" r="1.8" fill="currentColor"><title>${p.period}: ${fmt(p.value)}${p.gap ? " (source gap)" : ""}</title></circle>`;
+    : p.value == null ? `<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${h - 6}" y2="${h}" stroke="#c9ccc8" stroke-width="1.5"><title>${periodLabel(p.period, grain)}: not ingested</title></line>` : "")).join("");
+  const selected = drillKey && state.drill[drillKey]?.period?.[0];
+  const dots = series.map((p, i) => {
+    if (p.value == null) return "";
+    const tip = `<title>${periodLabel(p.period, grain)}: ${fmt(p.value)}${p.gap ? " (source gap)" : ""}${drillKey ? " · click for its events" : ""}</title>`;
+    const sel = p.period === selected;
+    const dot = `<circle cx="${x(i).toFixed(1)}" cy="${y(p.value).toFixed(1)}" r="${sel ? 3.2 : 1.8}" fill="${sel ? FOCUS_COLOR : "currentColor"}"/>`;
+    // A wide invisible hit target per period, so a point is easy to click.
+    const hit = drillKey ? `<rect class="hit" x="${(x(i) - Math.max(3, (w - 8) / n / 2)).toFixed(1)}" y="0" width="${Math.max(6, (w - 8) / n).toFixed(1)}" height="${h}" fill="transparent" data-period="${esc(p.period)}" data-grain="${esc(grain)}" data-drill="${esc(drillKey)}">${tip}</rect>` : `<g>${tip}</g>`;
+    return dot + hit;
   }).join("");
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" style="color:${LAYER_COLORS[state.layer]}" role="img" aria-label="weekly series">${gaps}<path d="${line}" fill="none" stroke="currentColor" stroke-width="1.6"/>${dots}</svg>`;
+  return `<div class="spark-wrap"><svg class="spark" viewBox="0 0 ${w} ${h}" style="color:${LAYER_COLORS[state.layer]}" role="img" aria-label="${GRAIN_NAMES[grain]} series">${gaps}<path d="${line}" fill="none" stroke="currentColor" stroke-width="1.6"/>${dots}</svg>
+    <div class="axis"><span>${esc(periodLabel(series[0].period, grain))}</span><span>${esc(GRAIN_NAMES[grain])}</span><span>${esc(periodLabel(series[n - 1].period, grain))}</span></div></div>`;
+}
+
+function changeHtml(c) {
+  if (c.previous == null) return "";
+  const days = Math.round((new Date(state.end) - new Date(state.start)) / 864e5) + 1;
+  const title = `previous ${days} days: ${fmt(c.previous)}`;
+  if (!c.previous) return c.value ? `<span class="change up" title="${esc(title)}">new vs previous window</span>` : "";
+  const pct = Math.round(((c.value - c.previous) / c.previous) * 100);
+  return `<span class="change ${pct > 0 ? "up" : pct < 0 ? "down" : ""}" title="${esc(title)}">${pct > 0 ? "▲" : pct < 0 ? "▼" : "="} ${Math.abs(pct)}% vs previous window</span>`;
 }
 
 function evidenceHtml(evidence) {
@@ -164,9 +374,12 @@ function cardHtml(c) {
   const placeNames = (c.places || []).map((p) => p.name).join(" · ");
   if (c.kind === "metric") {
     const dirs = c.directions ? `<div class="dirs">${Object.entries(c.directions).map(([k, v]) => `${esc(k)}: ${fmt(v)}`).join(" · ")}</div>` : "";
+    const key = `ev:${c.card_id}`;
+    const scope = c.corridor_id ? { corridor: c.corridor_id } : { place: c.places[0].place_id };
     return `<div class="kind">metric ${c.gap ? '<span class="badge gap">source gap in window</span>' : ""}</div>
       <h3>${esc(c.title)}</h3>
-      <div class="row"><div class="big">${fmt(c.value)}<span class="unit">${esc(c.unit || "")}</span></div>${sparkline(c.series)}</div>${dirs}`;
+      <div class="row"><div><div class="big">${fmt(c.value)}<span class="unit">${esc(c.unit || "")}</span></div>${changeHtml(c)}</div>${sparkline(c.series, key)}</div>${dirs}
+      ${drillHtml(key, { ...scope, metric: c.metric }, "Events behind this number")}`;
   }
   if (c.kind === "market") {
     return `<div class="kind">prediction market · ${esc(c.producer)}</div><h3>${esc(c.title)}</h3>
@@ -184,33 +397,410 @@ function cardHtml(c) {
     c.status === "streaming" ? '<span class="badge">streaming…</span>' : "",
   ].join("");
   const attrs = c.attrs || {};
-  const link = attrs.url ? ` · <a href="${esc(attrs.url)}" target="_blank" rel="noopener">source</a>` : "";
+  const viewLink = c.kind === "view" && /^\/views\/[a-z0-9][a-z0-9_-]{0,63}$/.test(c.pointer || "")
+    ? ` · <a href="${esc(c.pointer)}" target="_blank" rel="noopener noreferrer">open view</a>` : "";
+  const link = /^https?:\/\//i.test(attrs.url || "") ? ` · <a href="${esc(attrs.url)}" target="_blank" rel="noopener noreferrer">source</a>` : viewLink;
   const why = attrs.reason || attrs.why_it_matters || attrs.summary || "";
-  const body = c.body ? `<div class="body">${esc(c.body)}</div>` : why ? `<div class="body">${esc(why)}</div>` : "";
+  const failed = c.status === "failed" ? `<div class="step-error">${esc(c.error || "The session failed.")}</div>` : "";
+  const body = c.body ? `<div class="body md">${renderMarkdown(c.body)}</div>` : why ? `<div class="body md">${renderMarkdown(why)}</div>` : "";
   const actions = c.kind === "dig" && c.status !== "streaming"
-    ? `<div class="actions"><button class="action" data-act="refresh">Refresh</button>${c.session_id ? '<button class="action" data-act="resume">Resume session</button>' : ""}${c.body_path ? '<button class="action" data-act="export">Export draft</button>' : ""}</div>` : "";
+    ? `<div class="actions"><button class="action" data-act="refresh">Refresh</button>${c.session_id ? '<button class="action" data-act="resume">Resume session</button>' : ""}${c.body_path ? '<button class="action" data-act="export">Export draft</button>' : ""}</div>`
+    : viewLink ? `<div class="actions"><a class="action" href="${esc(c.pointer)}" target="_blank" rel="noopener noreferrer">Open interactive view</a></div>` : "";
   return `<div class="kind">${esc(c.kind)} · ${esc(c.producer || "")} ${badges}</div>
     <h3>${esc(c.question || c.title)}</h3>
     <div class="meta">${esc(placeNames)}${c.window_start ? ` · ${esc(c.window_start)} – ${esc(c.window_end)}` : ""}${c.as_of ? ` · as of ${esc(String(c.as_of).slice(0, 16))}` : ""}${link}</div>
-    ${body}${evidenceHtml(c.evidence)}${actions}`;
+    ${failed}${timelineHtml(c)}${body}${evidenceHtml(c.evidence)}${actions}`;
+}
+
+// ---------- dig timeline ----------
+// One row per step: plain-language label, status, elapsed time; specifics collapsed. Failures
+// and unverified quotations stay visible without expanding anything.
+function timelineHtml(c) {
+  const key = `tl:${c.card_id}`;
+  const tl = c.timeline;
+  if (!tl) {
+    if (c.kind !== "dig" || !c.session_id) return "";
+    if (state.open.has(key)) loadTimeline(c.card_id);
+    return `<details class="timeline" data-key="${esc(key)}" data-load="${esc(c.card_id)}"${state.open.has(key) ? " open" : ""}><summary>Steps</summary><div class="meta">Loading…</div></details>`;
+  }
+  const live = c.status === "streaming";
+  const tools = tl.steps.filter((s) => s.kind === "tool");
+  const sum = tl.summary || {};
+  const head = live
+    ? `Working · ${tools.length} steps`
+    : `${sum.steps ?? tools.length} steps${sum.seconds != null ? `, ${sum.seconds} s` : ""}`;
+  const open = live ? !state.closed.has(key) : state.open.has(key);
+  const problems = tl.steps.filter((s) => s.status === "failed" || s.detail?.warning);
+  const visible = !open && problems.length
+    ? `<div class="step-problems">${problems.map((s) => `<div class="${s.status === "failed" ? "step-error" : "step-warn"}">${esc(s.label)}${s.detail?.error ? `: ${esc(s.detail.error.slice(0, 160))}` : s.detail?.warning ? `: ${esc(s.detail.warning)}` : ""}</div>`).join("")}</div>` : "";
+  return `<details class="timeline${live ? " live" : ""}" data-key="${esc(key)}"${open ? " open" : ""}>
+      <summary>${esc(head)}${sum.failed ? ` · <span class="bad">${sum.failed} failed</span>` : ""}</summary>
+      <ol class="steps">${tl.steps.map((st) => stepHtml(c, st)).join("")}</ol></details>${visible}`;
+}
+
+function stepHtml(c, st) {
+  if (st.kind === "text") {
+    return `<li class="narration md${st.status === "running" ? " typing" : ""}">${renderMarkdown(st.text)}</li>`;
+  }
+  if (st.kind === "note") {
+    return `<li class="step ${esc(st.status)}"><div class="row1"><span class="icon"></span><span class="label">${esc(st.label)}</span></div></li>`;
+  }
+  const key = `st:${c.card_id}:${st.id}`;
+  const time = st.seconds != null ? `<span class="time">${st.seconds < 0.1 ? "<0.1" : st.seconds} s</span>` : "";
+  const err = st.detail?.error ? `<div class="step-error">${esc(st.detail.error.slice(0, 300))}</div>` : "";
+  const warn = st.detail?.warning ? `<div class="step-warn">${esc(st.detail.warning)}${(st.detail.unverified || []).map((q) => `<div class="quote">“${esc(q)}”</div>`).join("")}</div>` : "";
+  return `<li class="step ${esc(st.status)}"><details data-key="${esc(key)}"${state.open.has(key) ? " open" : ""}>
+      <summary><span class="icon"></span><span class="label">${esc(st.label)}</span>${time}</summary>
+      ${stepDetail(st.detail || {})}</details>${err}${warn}</li>`;
+}
+
+function stepDetail(d) {
+  const rows = [];
+  const add = (name, value) => rows.push(`<dt>${name}</dt><dd>${value}</dd>`);
+  if (d.query) add("query", esc(d.query));
+  if (d.results != null) add("results", esc(d.results));
+  if (/^https?:\/\//i.test(d.url || "")) add("url", `<a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">${esc(d.url)}</a>`);
+  if (d.path) add("path", esc(d.path));
+  if (d.pattern) add("pattern", `<code>${esc(d.pattern)}</code>`);
+  if (d.skill) add("skill", esc(d.skill));
+  if (d.sql) add("sql", `<pre>${esc(d.sql)}</pre>`);
+  if (d.rows != null) add("rows", esc(d.rows));
+  if (d.command) add("command", `<pre>${esc(d.command)}</pre>`);
+  if (d.excerpt) add("returned", `<pre class="excerpt">${esc(d.excerpt)}</pre>`);
+  if (d.withheld) add("returned", `<span class="meta">${esc(d.withheld)}</span>`);
+  return rows.length ? `<dl class="step-detail">${rows.join("")}</dl>` : `<div class="meta step-detail">No details.</div>`;
+}
+
+function findCard(cardId) {
+  return [...state.digs, ...state.cards].find((c) => c.card_id === cardId);
+}
+
+// Remember what the user opened or closed. Clicks, not toggle events: re-rendering recreates the
+// <details> elements, and their toggle events would read as user choices.
+$("stream").addEventListener("click", (e) => {
+  const summary = e.target.closest?.("summary");
+  const el = summary?.parentElement;
+  const key = el?.dataset?.key;
+  if (!key) return;
+  const opening = !el.open;
+  if (opening) { state.open.add(key); state.closed.delete(key); } else { state.open.delete(key); state.closed.add(key); }
+  if (opening && el.dataset.load) loadTimeline(el.dataset.load);
+  if (opening && state.drill[key]) loadDrill(key);
+}, true);
+
+const loadingTimelines = new Set();
+async function loadTimeline(cardId) {
+  const card = findCard(cardId);
+  if (!card || card.timeline || loadingTimelines.has(cardId)) return;
+  loadingTimelines.add(cardId);
+  try {
+    const r = await fetch(`/api/timeline?card_id=${encodeURIComponent(cardId)}`);
+    card.timeline = r.ok ? await r.json() : { steps: [], summary: { error: "No transcript for this card." } };
+  } finally {
+    loadingTimelines.delete(cardId);
+  }
+  scheduleRender();
+}
+
+let renderPending = false;
+function scheduleRender() {
+  if (renderPending) return;
+  renderPending = true;
+  // A timer, not requestAnimationFrame: a background tab still receives the dig's progress.
+  setTimeout(() => { renderPending = false; renderStream(); }, 60);
+}
+
+// Cards without a place never reach the map; this list, with a text filter, is how they are found.
+async function loadUnplaced() {
+  const params = viewParams();
+  params.set("q", state.unplacedQuery);
+  const data = await (await fetch(`/api/unplaced?${params}`)).json();
+  state.unplacedCards = data.cards;
+  state.unplacedMatches = data.count;
+}
+
+// Every dig card, wherever its places are: the way back to an earlier conversation.
+async function loadSessions() {
+  const data = await (await fetch(`/api/sessions?q=${encodeURIComponent(state.sessionsQuery)}`)).json();
+  state.sessions = data.cards;
+}
+
+async function openSessions() {
+  state.sessionsOpen = true;
+  state.unplacedOpen = false;
+  await loadSessions();
+  renderStream();
+}
+
+function selectSession(c) {
+  state.sessionsOpen = false;
+  if (c.layer && c.layer !== state.layer) setLayer(c.layer);
+  if (c.window_start && c.window_end) { setWindow({ start: c.window_start, end: c.window_end }); state.touched = true; }
+  state.digs = [c, ...state.digs.filter((d) => d.card_id !== c.card_id)];
+  state.pinned = c.card_id; // the chosen session card leads the stream
+  const pts = (c.places || []).filter((p) => p.lat != null);
+  const hubs = pts.filter((p) => p.level === "hub");
+  const shown = hubs.length ? hubs : pts;
+  state.focus = shown.length ? { ids: shown.map((p) => p.place_id), label: focusLabel(shown.map((p) => p.place_id)), corridor: null } : null;
+  state.profile = null;
+  if (!shown.length) { refresh(); return; }
+  if (shown.length === 1) {
+    map.flyTo({ center: [shown[0].lon, shown[0].lat], zoom: hubs.length ? 5 : 2, duration: 600 });
+  } else {
+    const lons = shown.map((p) => p.lon), lats = shown.map((p) => p.lat);
+    map.fitBounds([[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]], { padding: 60, maxZoom: 6, duration: 600 });
+  }
+  $("stream").scrollTop = 0;
+}
+
+// A clicked place keeps every card that names it or a place inside it; a clicked corridor keeps
+// cards naming both ends. The map rings the selection until it is cleared.
+async function setFocus(ids, label, corridor = null) {
+  state.focus = { ids, label, corridor };
+  state.pinned = null;
+  state.unplacedOpen = false;
+  state.sessionsOpen = false;
+  drawFocus();
+  writeHash();
+  renderStream();
+  $("stream").scrollTop = 0;
+  await loadProfile();
+  renderStream();
+}
+
+function clearFocus() {
+  state.focus = null;
+  state.profile = null;
+  drawFocus();
+  writeHash();
+  renderStream();
+}
+
+function inFocus(card) {
+  if (!state.focus) return true;
+  const ids = new Set((card.places || []).flatMap((p) =>
+    state.places.find((q) => q.place_id === p.place_id)?.ancestors || [p.place_id]));
+  return state.focus.ids.every((id) => ids.has(id));
+}
+
+// ---------- place profile ----------
+async function loadProfile() {
+  const f = state.focus;
+  if (!f || f.corridor || f.ids.length !== 1) { state.profile = null; return; }
+  const params = new URLSearchParams({ layer: state.layer, topic: state.topic, start: state.start, end: state.end, place: f.ids[0] });
+  const key = params.toString();
+  if (state.profile?.key === key) return;
+  try {
+    const r = await fetch(`/api/profile?${params}`);
+    state.profile = r.ok ? { key, data: await r.json() } : null;
+  } catch {
+    state.profile = null;
+  }
+}
+
+const pct = (v) => (v == null ? "" : `${Math.round(v * 100)}%`);
+
+function profileHtml(data) {
+  const usd = data.layer === "capital";
+  // Rows draw on several sources; when one was not fully ingested for the previous window, a
+  // missing "previous" value would be a guess, so none is shown.
+  const unknown = data.previous_missing.length > 0;
+  const unknownWhy = `not fully ingested for the previous window: ${data.previous_missing.join(", ")}`;
+  const rank = (r) => {
+    const key = `ev:profile:${r.entity_id}`;
+    const prev = unknown ? `<span class="prev" title="${esc(unknownWhy)}">prev n/a</span>`
+      : r.previous ? `<span class="prev" title="previous window">prev ${fmt(r.previous)}</span>` : `<span class="prev">new</span>`;
+    const drill = state.open.has(key) ? drillHtml(key, { place: data.place_id, entity: r.entity_id }, `Events with ${r.name}`) : "";
+    return `<li><button type="button" class="linkish name" data-open="${esc(key)}" title="Show the events behind this row">${esc(r.name)}</button>
+      <span class="num">${usd && r.usd != null ? "$" + fmt(r.usd) : fmt(r.score)}</span>${prev}${drill}</li>`;
+  };
+  const groups = data.groups.map((g) => `<h4>${esc(g.label)}</h4>` +
+    (g.rows.length ? `<ol class="ranks">${g.rows.map(rank).join("")}</ol>` : `<div class="meta">None in this window.</div>`)).join("");
+  const topics = data.topics.length ? `<h4>Topics <span class="meta">share of the place's ${esc(data.layer)} events</span></h4><ol class="ranks">${data.topics.map((t) =>
+    `<li><span class="name">${esc(t.label)}</span><span class="num">${pct(t.share)}</span><span class="prev"${unknown ? ` title="${esc(unknownWhy)}"` : ""}>${unknown ? "prev n/a" : t.previous_share != null ? `prev ${pct(t.previous_share)}` : "new"}</span></li>`).join("")}</ol>` : "";
+  const counted = usd ? "issuers ranked by USD raised, people by their share of rounds" : "ranked by fractional share of events (an event's share splits evenly among its entities)";
+  return `<div class="kind">profile · ${esc(data.layer)}</div><h3>${esc(placeName(data.place_id))}</h3>
+    <div class="meta">${esc(data.window[0])} – ${esc(data.window[1])}; “prev” is ${esc(data.previous_window[0])} – ${esc(data.previous_window[1])}${unknown ? ` (${esc(unknownWhy)})` : ""}. ${esc(counted)}.</div>
+    ${groups || `<div class="meta">No profile for the ${esc(data.layer)} layer.</div>`}${topics}`;
+}
+
+// ---------- events behind a number ----------
+function drillHtml(key, scope, label) {
+  const d = (state.drill[key] ||= { scope, period: null, data: null });
+  d.scope = scope;
+  const open = state.open.has(key);
+  if (open && !d.data) loadDrill(key);
+  let body = "";
+  if (open) {
+    const period = d.period ? `<div class="chip">${esc(periodLabel(d.period[0], d.period[2]))} only · <button type="button" class="linkish" data-drill-clear="${esc(key)}">whole window</button></div>` : "";
+    body = period + (d.data ? eventsList(key, d.data) : `<div class="meta">Loading…</div>`);
+  }
+  return `<details class="drill" data-key="${esc(key)}"${open ? " open" : ""}><summary>${esc(label)}</summary>${body}</details>`;
+}
+
+function eventsList(key, data) {
+  if (data.error) return `<div class="step-error">${esc(data.error)}</div>`;
+  if (!data.events.length) return `<div class="meta">No events.</div>`;
+  const rows = data.events.map((e) => {
+    const title = e.source_url ? `<a href="${esc(e.source_url)}" target="_blank" rel="noopener noreferrer">${esc(e.title)}</a>` : esc(e.title);
+    const value = [e.value_usd != null ? "$" + fmt(e.value_usd) : "", e.weight !== 1 ? `share ${e.weight}` : ""].filter(Boolean).join(" · ");
+    return `<li><span class="date">${esc(e.time_precision === "year" ? e.date.slice(0, 4) : e.date)}</span><span class="title">${title}</span><span class="val">${esc(value)}</span></li>`;
+  }).join("");
+  const more = data.events.length < data.total ? `<button type="button" class="linkish" data-drill-more="${esc(key)}">Show more (${data.total - data.events.length} left)</button>` : "";
+  // With an entity filter the place's share is not the entity's share, so no sum is shown.
+  const sum = state.drill[key]?.scope.entity ? "" : ` · sum ${fmt(data.weight)}${data.usd != null ? ` · $${fmt(data.usd)}` : ""}`;
+  return `<div class="meta">${data.total} events${sum}</div><ol class="events">${rows}</ol>${more}`;
+}
+
+async function loadDrill(key, more = false) {
+  const d = state.drill[key];
+  if (!d || d.loading) return;
+  d.loading = true;
+  const params = viewParams();
+  for (const [k, v] of Object.entries(d.scope)) if (v) params.set(k, v);
+  if (d.period) { params.set("from", d.period[0]); params.set("to", d.period[1]); }
+  params.set("offset", more && d.data ? d.data.events.length : 0);
+  try {
+    const r = await fetch(`/api/events?${params}`);
+    const data = await r.json();
+    if (!r.ok) d.data = { total: 0, weight: 0, events: [], error: data.error };
+    else d.data = more && d.data ? { ...data, events: [...d.data.events, ...data.events] } : data;
+  } catch {
+    d.data = { total: 0, weight: 0, events: [], error: "Server unreachable." };
+  } finally {
+    d.loading = false;
+  }
+  scheduleRender();
+}
+
+// Sparkline points, "whole window", "show more", and profile rows.
+$("stream").addEventListener("click", (e) => {
+  const t = e.target.closest?.("[data-period], [data-drill-clear], [data-drill-more], [data-open]");
+  if (!t) return;
+  e.stopPropagation();
+  if (t.dataset.period) {
+    const d = state.drill[t.dataset.drill];
+    if (!d) return;
+    const same = d.period?.[0] === t.dataset.period;
+    d.period = same ? null : [t.dataset.period, periodEnd(t.dataset.period, t.dataset.grain), t.dataset.grain];
+    d.data = null;
+    state.open.add(t.dataset.drill);
+  } else if (t.dataset.drillClear) {
+    state.drill[t.dataset.drillClear].period = null;
+    state.drill[t.dataset.drillClear].data = null;
+  } else if (t.dataset.drillMore) {
+    loadDrill(t.dataset.drillMore, true);
+    return;
+  } else if (t.dataset.open) {
+    const key = t.dataset.open;
+    if (state.open.has(key)) state.open.delete(key); else state.open.add(key);
+  }
+  scheduleRender();
+});
+
+// ---------- stream ----------
+function streamHead(metrics, others) {
+  const head = $("stream-head");
+  const scope = state.focus
+    ? `for <b>${esc(state.focus.label)}</b> · <button type="button" class="linkish" id="focus-clear">show all in view</button>`
+    : "in view";
+  head.innerHTML = (state.offline ? `<div class="bad">Server unreachable: the cards below are stale. Restart serve; the view refreshes on the next change.</div>` : "") +
+    `${metrics} metric cards · ${others} other cards ${scope}` +
+    (state.unplaced ? ` · <button type="button" class="linkish" id="unplaced-toggle">${state.unplaced} without a place</button>` : "");
+  const clear = $("focus-clear");
+  if (clear) clear.onclick = clearFocus;
+  const toggle = $("unplaced-toggle");
+  if (toggle) toggle.onclick = async () => {
+    state.unplacedOpen = true;
+    state.sessionsOpen = false;
+    await loadUnplaced();
+    renderStream();
+  };
+}
+
+function emptyNotice() {
+  const w = state.windows[state.layer] || {};
+  const range = w.first ? `${state.layer} data runs from ${w.first} to ${w.last}.` : `No ${state.layer} data is ingested yet.`;
+  const offer = w.first && (state.start !== w.start || state.end !== w.end)
+    ? ` <button type="button" class="action" id="use-layer-window">Show ${esc(w.start)} – ${esc(w.end)}</button>` : "";
+  return `<div class="empty">Nothing on ${esc(state.layer)} ${state.focus ? `for ${esc(state.focus.label)}` : "in view"} between ${esc(state.start)} and ${esc(state.end)}. ${esc(range)}${offer}
+    <div class="meta">Click a place or an arc to dig.</div></div>`;
+}
+
+// A list view (cards without a place, or sessions) with a debounced text filter.
+function listView(head, query, onQuery, cards, onPick) {
+  $("stream-head").innerHTML = `<button type="button" class="linkish" id="list-back">← back to cards in view</button> · ${head}`;
+  $("list-back").onclick = () => { state.unplacedOpen = false; state.sessionsOpen = false; renderStream(); };
+  $("stream").innerHTML = `<input type="search" id="list-q" class="search" placeholder="Filter by text" value="${esc(query)}">`;
+  let timer;
+  $("list-q").oninput = (e) => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      await onQuery(e.target.value);
+      const box = $("list-q");
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    }, 250);
+  };
+  if (!cards.length) $("stream").insertAdjacentHTML("beforeend", `<div class="empty">No card matches.</div>`);
+  for (const c of cards) {
+    const el = document.createElement("article");
+    el.className = "card" + (onPick ? " pick" : "");
+    el.innerHTML = onPick ? sessionHtml(c) : cardHtml(c);
+    if (onPick) {
+      el.tabIndex = 0;
+      el.onclick = () => onPick(c);
+      el.onkeydown = (e) => { if (e.key === "Enter") onPick(c); };
+    }
+    $("stream").appendChild(el);
+  }
+}
+
+function renderUnplaced() {
+  listView(`${state.unplacedMatches} of ${state.unplaced} ${esc(state.layer)} cards without a place, ${esc(state.start)} – ${esc(state.end)}`,
+    state.unplacedQuery, async (q) => { state.unplacedQuery = q; await loadUnplaced(); renderUnplaced(); }, state.unplacedCards || [], null);
+}
+
+function renderSessions() {
+  listView(`${state.sessions.length} dig sessions, newest first; pick one to open it on the map`,
+    state.sessionsQuery, async (q) => { state.sessionsQuery = q; await loadSessions(); renderSessions(); }, state.sessions, selectSession);
+}
+
+function sessionHtml(c) {
+  const badges = [
+    `<span class="badge">${esc(c.status || "done")}</span>`,
+    c.visibility === "private" ? '<span class="badge private">private</span>' : "",
+    c.staleness > 0 ? `<span class="badge stale">${c.staleness} new events since</span>` : "",
+  ].join("");
+  const places = (c.places || []).map((p) => p.name).join(" · ") || "no place";
+  return `<div class="kind">${esc(c.layer || "any layer")} ${badges}</div><h3>${esc(c.question || c.title)}</h3>
+    <div class="meta">${esc(places)}${c.window_start ? ` · ${esc(c.window_start)} – ${esc(c.window_end)}` : ""} · as of ${esc(String(c.as_of).slice(0, 16))}</div>`;
 }
 
 function renderStream() {
-  const all = [...state.digs, ...state.cards.filter((c) => !state.digs.some((d) => d.card_id === c.card_id))];
+  if (state.sessionsOpen) return renderSessions();
+  if (state.unplacedOpen) return renderUnplaced();
+  const all = [...state.digs, ...state.cards.filter((c) => !state.digs.some((d) => d.card_id === c.card_id))].filter(inFocus);
   const metrics = all.filter((c) => c.kind === "metric").length;
-  $("stream-head").textContent = `${metrics} metric cards · ${all.length - metrics} other cards in view`;
-  all.sort((a, b) => (a.kind === "metric" ? 0 : 1) - (b.kind === "metric" ? 0 : 1));
+  streamHead(metrics, all.length - metrics);
+  const rank = (c) => (c.card_id === state.pinned ? -1 : c.kind === "metric" ? 0 : 1);
+  all.sort((a, b) => rank(a) - rank(b));
+  if (state.profile && state.focus) all.unshift({ card_id: "profile", kind: "profile", data: state.profile.data });
   if (!all.length) {
-    $("stream").innerHTML = `<div class="empty">Nothing on this layer in view. Click a place or an arc to dig.</div>`;
+    $("stream").innerHTML = emptyNotice();
+    const use = $("use-layer-window");
+    if (use) use.onclick = () => { setWindow(state.windows[state.layer]); state.touched = false; refresh(); };
     return;
   }
   $("stream").innerHTML = "";
   for (const c of all) {
     const el = document.createElement("article");
-    el.className = "card" + (c.status === "streaming" ? " streaming" : "");
-    el.innerHTML = cardHtml(c);
-    el.onmouseenter = () => highlight(c);
-    el.onmouseleave = () => highlight(null);
+    el.className = "card" + (c.status === "streaming" ? " streaming" : "") + (c.kind === "profile" ? " profile" : "");
+    el.innerHTML = c.kind === "profile" ? profileHtml(c.data) : cardHtml(c);
+    if (c.kind !== "profile") {
+      el.onmouseenter = () => highlight(c);
+      el.onmouseleave = () => highlight(null);
+    }
     el.onclick = (e) => {
       const act = e.target.dataset?.act;
       if (act === "refresh") dig(c.trigger || triggerFromCard(c), { refresh: c.card_id });
@@ -243,7 +833,8 @@ function highlight(card) {
 // ---------- dig ----------
 function digForm(title, meta, trigger) {
   const id = "q" + Math.random().toString(36).slice(2);
-  const html = `<div class="popup"><h4>${esc(title)}</h4><div class="meta">${esc(meta)}</div>
+  const novault = state.vault ? "" : `<div class="meta warn">No notes vault attached: answers use the store and public sources only.</div>`;
+  const html = `<div class="popup"><h4>${esc(title)}</h4><div class="meta">${esc(meta)}</div>${novault}
     <textarea id="${id}" rows="3" placeholder="Question (optional): what is happening here on the ${esc(state.layer)} layer?"></textarea>
     <div class="actions"><button class="action" id="${id}-go">Dig</button></div></div>`;
   return { html, bind: (popup) => {
@@ -263,6 +854,7 @@ function placePopup(p, lngLat) {
   const f = digForm(p.name, `${p.level} · ${state.layer}: ${fmt(Number(p.value))} in window`, baseTrigger({ places: [p.place_id] }));
   const popup = new maplibregl.Popup({ maxWidth: "280px" }).setLngLat(lngLat).setHTML(f.html).addTo(map);
   f.bind(popup);
+  setFocus([p.place_id], p.name);
 }
 
 function corridorPopup(c, lngLat) {
@@ -270,6 +862,7 @@ function corridorPopup(c, lngLat) {
   const f = digForm(`${c.a} ↔ ${c.b}`, dirs, baseTrigger({ places: [c.a_id, c.b_id], corridor: c.corridor_id }));
   const popup = new maplibregl.Popup({ maxWidth: "300px" }).setLngLat(lngLat).setHTML(f.html).addTo(map);
   f.bind(popup);
+  setFocus([c.a_id, c.b_id], `${c.a} ↔ ${c.b}`, c.corridor_id);
 }
 
 function triggerFromCard(c) {
@@ -327,7 +920,12 @@ async function dig(trigger, opts = {}) {
       return;
     }
   }
-  const pending = { card_id: "pending-" + Date.now(), kind: "dig", status: "streaming", producer: "dig", question: trigger.question || "Dig", body: "", places: (trigger.places || []).map((id) => ({ ...state.places.find((p) => p.place_id === id), role: "subject" })), bbox: trigger.bbox, trigger };
+  const pending = { card_id: "pending-" + Date.now(), kind: "dig", status: "streaming", producer: "dig", question: trigger.question || "Dig", body: "", places: (trigger.places || []).map((id) => ({ ...state.places.find((p) => p.place_id === id), role: "subject" })), bbox: trigger.bbox, trigger, timeline: { steps: [], summary: null } };
+  const upsert = (step) => {
+    const steps = pending.timeline.steps;
+    const i = steps.findIndex((s) => s.id === step.id);
+    if (i >= 0) steps[i] = step; else steps.push(step);
+  };
   state.digs = [pending, ...state.digs];
   renderStream();
   $("stream").scrollTop = 0;
@@ -345,10 +943,16 @@ async function dig(trigger, opts = {}) {
       buf = buf.slice(idx + 2);
       const ev = (chunk.match(/^event: (.*)$/m) || [])[1];
       const data = JSON.parse((chunk.match(/^data: (.*)$/m) || [, "null"])[1]);
-      if (ev === "progress") { pending.body = data.text; }
-      else if (ev === "card") { Object.assign(pending, data, { trigger }); pending.card_id = data.card_id; }
-      else if (ev === "error") { pending.status = "failed"; pending.body = "Error: " + data.message; }
-      renderStream();
+      if (ev === "step") upsert(data);
+      else if (ev === "text") {
+        const step = pending.timeline.steps.find((s) => s.id === data.id);
+        if (step) step.text += data.delta;
+        else upsert({ id: data.id, kind: "text", status: "running", text: data.delta, detail: {} });
+      }
+      else if (ev === "summary") pending.timeline.summary = data;
+      else if (ev === "card") { const timeline = pending.timeline; Object.assign(pending, data, { trigger, timeline }); pending.card_id = data.card_id; }
+      else if (ev === "error") { pending.status = "failed"; pending.error = data.message; }
+      scheduleRender();
     }
   }
   if (pending.status === "streaming") pending.status = "done";

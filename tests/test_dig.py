@@ -162,3 +162,33 @@ def test_review_fixes_for_lookup_privacy_and_sources(broker: dig.Broker) -> None
     snapshot = broker.workspace / "evidence" / "sha256" / "abc"
     snapshot.write_text("captured page text that can be quoted")
     assert dig.fetch_source(broker, str(snapshot)).text is not None
+
+
+def test_vault_skill_inventory_reaches_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault, bin_dir = tmp_path / "vault", tmp_path / "bin"
+    vault.mkdir()
+    bin_dir.mkdir()
+    fake = bin_dir / dig.INVENTORY_CMD
+    fake.write_text(
+        '#!/bin/sh\n[ "$1" = --project ] || exit 2\necho "--- $2/.agents/skills/x/SKILL.md"\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    prompt, notes = dig.system_prompt(vault)
+    assert f"--- {vault}/.agents/skills/x/SKILL.md" in prompt and notes == []
+
+    fake.write_text("#!/bin/sh\necho broken >&2\nexit 3\n")
+    prompt, notes = dig.system_prompt(vault)
+    assert "Skills defined in the vault" not in prompt
+    assert notes == [
+        f"The vault's skills were not loaded: {dig.INVENTORY_CMD} exited with 3: broken."
+    ]
+
+    fake.unlink()
+    _, notes = dig.system_prompt(vault)
+    assert notes == [f"The vault's skills were not loaded: {dig.INVENTORY_CMD} is not installed."]
+
+    prompt, notes = dig.system_prompt(None)
+    assert "No notes vault is attached" in prompt and notes

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any
 
+import duckdb
 import typer
 
+from region_atlas import dig
 from region_atlas import metrics as metric_build
 from region_atlas.ingest import digest, formd, grants, markets, openalex, policy, talent
-from region_atlas.store import WorkspaceError, connect, init_workspace, load_env
+from region_atlas.store import WorkspaceError, connect, data_dir, init_workspace, load_env
 
 app = typer.Typer(
     add_completion=False,
@@ -21,11 +24,16 @@ app = typer.Typer(
 )
 ingest_app = typer.Typer(help="Ingest sources into the store. Every job is idempotent.")
 metrics_app = typer.Typer(help="Build and query metrics.")
+card_app = typer.Typer(help="Emit, inspect, and export evidence-backed cards.")
+view_app = typer.Typer(help="Register and list standalone interactive HTML views.")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(metrics_app, name="metrics")
+app.add_typer(card_app, name="card")
+app.add_typer(view_app, name="view")
 
 Since = Annotated[str, typer.Option("--since", help="First day, YYYY-MM-DD.")]
 Until = Annotated[str, typer.Option("--until", help="Last day, YYYY-MM-DD.")]
+NON_INGEST_COMMANDS = {"serve", "sql", "card", "view"}
 
 
 @dataclass(frozen=True)
@@ -37,16 +45,13 @@ class Context:
 @app.callback()
 def main(
     ctx: typer.Context,
-    workspace: Annotated[
-        Path, typer.Option("--workspace", help="Workspace directory holding store.duckdb.")
-    ],
     as_json: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
 ) -> None:
-    ctx.obj = Context(workspace=workspace.expanduser().resolve(), as_json=as_json)
-    # Ingest credentials; `serve` skips them so dig sessions never inherit them.
-    if ctx.invoked_subcommand != "serve":
+    ctx.obj = Context(workspace=data_dir().resolve(), as_json=as_json)
+    # Ingest credentials; non-ingest and session-facing commands skip them so dig sessions never inherit them.
+    if ctx.invoked_subcommand not in NON_INGEST_COMMANDS:
         try:
-            load_env(ctx.obj.workspace)
+            load_env()
         except WorkspaceError as exc:
             fail(str(exc))
 
@@ -270,6 +275,167 @@ def refresh(
     emit(ctx, summary, "\n".join(lines))
     if failed:
         raise typer.Exit(1)
+
+
+@app.command()
+def sql(
+    ctx: typer.Context,
+    query: Annotated[str, typer.Argument(help="Single read-only SELECT or WITH query.")],
+) -> None:
+    """Run one read-only SQL query against the workspace store."""
+    try:
+        with connect(ctx.obj.workspace, read_only=True) as con:
+            rows = dig.query_con(con, query)
+    except (WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    text = "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in rows) or "no rows"
+    emit(ctx, rows, text)
+
+
+def _parse_place_arg(spec: str) -> dict[str, str]:
+    # Place IDs contain colons (`place:hub:hong-kong`); an optional `:role` suffix names a role.
+    roles = {"subject", "issuer", "target", "origin", "destination"}
+    head, sep, tail = spec.rpartition(":")
+    if sep and tail in roles and head.startswith("place:"):
+        return {"place_id": head, "role": tail}
+    return {"place_id": spec, "role": "subject"}
+
+
+@card_app.command("emit")
+def card_emit(
+    ctx: typer.Context,
+    file: Annotated[
+        str,
+        typer.Option("--file", "-f", help="JSON card payload path, or '-' for stdin."),
+    ] = "-",
+    session: Annotated[
+        str | None, typer.Option("--session", help="Session ULID when emitting inside a dig.")
+    ] = None,
+    supersedes: Annotated[
+        str | None, typer.Option("--supersedes", help="Earlier card ID this card replaces.")
+    ] = None,
+    vault: Annotated[
+        Path | None,
+        typer.Option("--vault", help="Vault root allowed for private note evidence."),
+    ] = None,
+) -> None:
+    """Validate places, verify evidence quotations, and store a card."""
+    try:
+        raw = sys.stdin.read() if file == "-" else Path(file).expanduser().read_text()
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            fail("card payload must be a JSON object")
+        if vault is not None and not vault.expanduser().is_dir():
+            fail(f"not a directory: {vault}")
+        broker = dig.Broker(ctx.obj.workspace, vault=vault.expanduser() if vault else None)
+        report = dig.emit_card_cli(broker, payload, session_id=session, supersedes=supersedes)
+    except (OSError, json.JSONDecodeError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    verified = sum(1 for e in report["evidence"] if e["verified"])
+    text = (
+        f"card_id: {report['card_id']}\n"
+        f"visibility: {report['visibility']}\n"
+        f"evidence: {verified}/{len(report['evidence'])} verified"
+    )
+    emit(ctx, report, text)
+
+
+@card_app.command("show")
+def card_show(
+    ctx: typer.Context,
+    card_id: Annotated[str, typer.Argument(help="Card ID to inspect.")],
+) -> None:
+    """Show a stored card, its body, and its evidence verification status."""
+    try:
+        with connect(ctx.obj.workspace, read_only=True):
+            pass
+        card = dig.load_card(dig.Broker(ctx.obj.workspace), card_id)
+    except (WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    text = f"{card['card_id']}  [{card['kind']}/{card['visibility']}]  {card['title']}\n\n{card.get('body', '').rstrip()}"
+    emit(ctx, card, text)
+
+
+@card_app.command("export")
+def card_export(
+    ctx: typer.Context,
+    card_id: Annotated[str, typer.Argument(help="Dig card ID to export.")],
+    export_dir: Annotated[
+        Path, typer.Option("--dir", help="Target Encounters directory (never overwrites).")
+    ],
+) -> None:
+    """Export a dig card as a draft Markdown note."""
+    target = export_dir.expanduser()
+    if not target.is_dir():
+        fail(f"not a directory: {target}")
+    try:
+        with connect(ctx.obj.workspace, read_only=True):
+            pass
+        path = dig.export_card(dig.Broker(ctx.obj.workspace, export_dir=target), card_id)
+    except (WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    emit(ctx, {"card_id": card_id, "path": str(path)}, str(path))
+
+
+@view_app.command("register")
+def view_register(
+    ctx: typer.Context,
+    html_file: Annotated[Path, typer.Argument(help="Standalone HTML file to register.")],
+    slug: Annotated[str, typer.Option("--slug", help="URL slug under /views/<slug>.")],
+    title: Annotated[str, typer.Option("--title", help="Display title on the card stream.")],
+    place: Annotated[
+        list[str],
+        typer.Option("--place", help="Place ID (optionally `:role`, e.g. place:hub:hong-kong)."),
+    ],
+    summary: Annotated[str | None, typer.Option("--summary", help="Short summary.")] = None,
+    layer: Annotated[str | None, typer.Option("--layer", help="Optional layer filter.")] = None,
+    since: Annotated[str | None, typer.Option("--since", help="Optional window start.")] = None,
+    until: Annotated[str | None, typer.Option("--until", help="Optional window end.")] = None,
+    topic: Annotated[list[str] | None, typer.Option("--topic", help="Optional topic ID.")] = None,
+    private: Annotated[
+        bool, typer.Option("--private", help="Mark view as containing personal context.")
+    ] = False,
+) -> None:
+    """Copy a standalone HTML artifact into the workspace and link it to map places."""
+    try:
+        w_start = date.fromisoformat(since) if since else None
+        w_end = date.fromisoformat(until) if until else None
+        broker = dig.Broker(ctx.obj.workspace)
+        report = dig.register_view(
+            broker,
+            html_file.expanduser(),
+            slug=slug,
+            title=title,
+            places=[_parse_place_arg(p) for p in place],
+            summary=summary,
+            layer=layer,
+            window_start=w_start,
+            window_end=w_end,
+            topics=topic,
+            private=private,
+        )
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    text = f"{report['card_id']}  {report['pointer']}  ({report['visibility']})"
+    emit(ctx, report, text)
+
+
+@view_app.command("list")
+def view_list(ctx: typer.Context) -> None:
+    """List active registered HTML views."""
+    try:
+        with connect(ctx.obj.workspace, read_only=True) as con:
+            views = dig.list_views(con)
+    except (WorkspaceError, duckdb.Error) as exc:
+        fail(str(exc))
+    text = (
+        "\n".join(
+            f"{v['attrs'].get('slug', '?'):<24} {v['pointer']:<32} {v['visibility']:<8} {v['title']}"
+            for v in views
+        )
+        or "no views"
+    )
+    emit(ctx, views, text)
 
 
 @app.command()

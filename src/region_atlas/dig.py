@@ -13,7 +13,10 @@ import hashlib
 import html.parser
 import json
 import re
+import shutil
+import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -23,11 +26,11 @@ from typing import Any
 
 import duckdb
 
-from region_atlas import api
+from region_atlas import api, steps
 from region_atlas.evidence import store_evidence
 from region_atlas.http import SourceError, request
 from region_atlas.ids import event_id, question_key, split_id, ulid
-from region_atlas.store import env_path, insert_rows, store_path
+from region_atlas.store import default_env_path, insert_rows, store_path
 
 Emit = Callable[[str, dict[str, Any]], None]
 MAX_QUERY_ROWS = 200
@@ -179,20 +182,25 @@ def _with_body(broker: Broker, card: dict[str, Any]) -> dict[str, Any]:
 # ---------- tools ----------
 
 
-def run_query(broker: Broker, sql: str) -> list[dict[str, Any]]:
-    """Run one read-only SELECT against the store with external access disabled."""
+def query_con(con: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
+    """Run one read-only SELECT against `con` with external access disabled."""
     statement = sql.strip().rstrip(";")
     if ";" in statement or not READ_SQL.match(statement) or FORBIDDEN_SQL.search(statement):
         raise ValueError("only a single SELECT or WITH query over store tables is allowed")
+    con.execute("SET enable_external_access = false")
+    con.execute("BEGIN")
+    try:
+        cursor = con.execute(f"SELECT * FROM ({statement}) LIMIT {MAX_QUERY_ROWS}")
+        names = [d[0] for d in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+    finally:
+        con.execute("ROLLBACK")
+
+
+def run_query(broker: Broker, sql: str) -> list[dict[str, Any]]:
+    """Run one read-only SELECT against the store with external access disabled."""
     with broker.db() as con:
-        con.execute("SET enable_external_access = false")
-        con.execute("BEGIN")
-        try:
-            cursor = con.execute(f"SELECT * FROM ({statement}) LIMIT {MAX_QUERY_ROWS}")
-            names = [d[0] for d in cursor.description]
-            return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
-        finally:
-            con.execute("ROLLBACK")
+        return query_con(con, sql)
 
 
 class _Text(html.parser.HTMLParser):
@@ -274,7 +282,7 @@ def fetch_source(broker: Broker, source: str) -> SourceText:
 
 @dataclass
 class DigState:
-    session_id: str
+    session_id: str | None
     trigger: Trigger
     supersedes: str | None
     private: bool = False  # set when refreshing or resuming a private card
@@ -346,6 +354,11 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
                     }
                 )
             trig = state.trigger
+            producer = (
+                f"dig:{state.session_id}"
+                if state.session_id
+                else str(args.get("producer") or "cli")
+            )
             con.execute(
                 "INSERT INTO card (card_id, kind, layer, title, question, question_key, body_path,"
                 " window_start, window_end, as_of, session_id, supersedes, visibility, producer, attrs)"
@@ -362,7 +375,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
                     state.session_id,
                     supersedes,
                     "private" if private else "public",
-                    f"dig:{state.session_id}",
+                    producer,
                     json.dumps({"trigger": trig.to_json(), "summary": args.get("summary")}),
                 ],
             )
@@ -399,7 +412,9 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
             insert_rows(
                 con, "card_evidence", [{"card_id": card_id, "evidence_id": e} for e in evidence_ids]
             )
-            proposed = _proposed_events(con, state, args.get("proposed_events") or [])
+            proposed = _proposed_events(
+                con, state, args.get("proposed_events") or [], producer=producer
+            )
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
@@ -415,16 +430,22 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
 
 
 def _proposed_events(
-    con: duckdb.DuckDBPyConnection, state: DigState, items: list[dict[str, Any]]
+    con: duckdb.DuckDBPyConnection,
+    state: DigState,
+    items: list[dict[str, Any]],
+    *,
+    producer: str | None = None,
 ) -> int:
     """Agent-proposed events are stored as `inferred`, which no metric admits."""
     count = 0
+    scope_prefix = state.session_id or "cli"
+    event_producer = producer or (f"dig:{state.session_id}" if state.session_id else "cli")
     for item in items:
         etype = item.get("event_type")
         if not con.execute("SELECT 1 FROM event_type WHERE event_type = ?", [etype]).fetchone():
             continue
         native = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:16]
-        eid = event_id("session", f"{state.session_id}:{native}")
+        eid = event_id("session", f"{scope_prefix}:{native}")
         con.execute(
             "INSERT OR IGNORE INTO event (event_id, event_type, occurred_at, time_precision, derivation,"
             " source, source_url, producer, title) VALUES (?, ?, ?, 'day', 'inferred', 'dig', ?, ?, ?)",
@@ -433,7 +454,7 @@ def _proposed_events(
                 etype,
                 item.get("occurred_at"),
                 item.get("source_url"),
-                f"dig:{state.session_id}",
+                event_producer,
                 item.get("title"),
             ],
         )
@@ -490,8 +511,7 @@ once with your answer.
 Method:
 1. Start with mcp__atlas__query_store to see what the dashboard already has (counts, events, cards).
 2. Fill gaps from primary sources on the web, the installed skills, and, when the question is \
-personal (watched labs, deadlines, applications), the user's notes in the read-only vault through \
-the obsidian-notes skill.
+personal (watched labs, deadlines, applications), the user's notes in the read-only vault.
 3. Every claim in the card body that is not a store count needs evidence: an exact quotation copied \
 verbatim from the source, and the source as an http(s) URL, a work ID like work:arxiv:2611.03815, \
 or the absolute path of a vault note. The dashboard re-checks each quotation against the source; \
@@ -507,6 +527,51 @@ what the dashboard data is missing. Places must be place IDs from the entity tab
 """
     + STORE_GUIDE
 )
+
+
+INVENTORY_CMD = "agent-skill-inventory"
+
+
+def vault_skills(vault: Path) -> tuple[str, str | None]:
+    """The vault's project skill inventory, or why it could not be read.
+
+    The session's SessionStart hook inventories only its `cwd` (the workspace), so skills that
+    live in the vault would otherwise never reach the session.
+    """
+    exe = shutil.which(INVENTORY_CMD)
+    if exe is None:
+        return "", f"{INVENTORY_CMD} is not installed"
+    try:
+        done = subprocess.run(
+            [exe, "--project", str(vault)], capture_output=True, text=True, timeout=60, check=True
+        )
+    except subprocess.CalledProcessError as exc:
+        return "", f"{INVENTORY_CMD} exited with {exc.returncode}: {exc.stderr.strip()[:300]}"
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return "", f"{INVENTORY_CMD} failed: {exc}"
+    return done.stdout.strip(), None
+
+
+def system_prompt(vault: Path | None) -> tuple[str, list[str]]:
+    """The appended system prompt, and notes for the progress stream."""
+    if vault is None:
+        return (
+            SYSTEM
+            + "\nNo notes vault is attached to this session, so the user's personal notes are "
+            "unavailable. If the question depends on them, say so in the card body and answer only "
+            "from the store and public sources; never guess what the notes would say.\n",
+            ["No notes vault is attached: personal notes are unavailable to this session."],
+        )
+    prompt = SYSTEM + f"\nThe user's notes vault is {vault.resolve()} (read-only).\n"
+    inventory, problem = vault_skills(vault)
+    if problem:
+        return prompt, [f"The vault's skills were not loaded: {problem}."]
+    if inventory:
+        prompt += (
+            "\nSkills defined in the vault (read a skill's SKILL.md before using it; the vault "
+            "stays read-only, so skip any step that writes):\n" + inventory + "\n"
+        )
+    return prompt, []
 
 
 def _encoded_cwd(path: Path) -> str:
@@ -529,16 +594,14 @@ async def _run(
     broker: Broker, trigger: Trigger, emit: Emit, *, refresh: str | None, resume: str | None
 ) -> None:
     from claude_agent_sdk import (
-        AssistantMessage,
         ClaudeAgentOptions,
         ClaudeSDKClient,
         ResultMessage,
         SystemMessage,
-        TextBlock,
-        ToolUseBlock,
         create_sdk_mcp_server,
         tool,
     )
+    from claude_agent_sdk.types import StreamEvent
 
     target = refresh or resume
     previous = None
@@ -580,7 +643,10 @@ async def _run(
     state = DigState(
         session_id, trigger, target, private=bool(previous and previous["visibility"] == "private")
     )
-    log: list[str] = []
+    prompt, notes = system_prompt(broker.vault)
+    timeline = steps.Timeline(broker.vault)
+    for note in notes:
+        emit("step", timeline.note(note, failed=True, ts=time.time()).to_json(show_private=False))
 
     @tool(
         "query_store",
@@ -661,14 +727,15 @@ async def _run(
             report = await asyncio.to_thread(save_card, broker, state, args)
         except (ValueError, duckdb.Error) as exc:
             return {"content": [{"type": "text", "text": f"error: {exc}"}], "is_error": True}
-        emit("progress", {"text": progress_text(log + ["card stored, checking evidence"])})
+        # The page swaps its pending card for the stored one now, not when the session ends.
+        emit("card", await asyncio.to_thread(load_card, broker, report["card_id"]))
         return {"content": [{"type": "text", "text": json.dumps(report)}]}
 
     server = create_sdk_mcp_server("atlas", "1.0.0", [query_store, emit_card])
     # The sandbox enforces Read deny rules for Bash too, so the credentials file stays unreadable.
     denied = [
         f"Edit(/{broker.workspace.resolve()}/**)",
-        f"Read(/{env_path(broker.workspace.resolve())})",
+        f"Read(/{default_env_path().resolve()})",
     ]
     add_dirs: list[str | Path] = []
     if broker.vault:
@@ -692,9 +759,10 @@ async def _run(
             "excludedCommands": ["papers"],
         },
         mcp_servers={"atlas": server},
-        system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM},
+        system_prompt={"type": "preset", "preset": "claude_code", "append": prompt},
         resume=agent_resume,
         max_turns=60,
+        include_partial_messages=True,
     )
 
     status, error = "failed", None
@@ -710,21 +778,27 @@ async def _run(
                     "resume" if resume else "refresh" if refresh else "new",
                 )
             )
+            streaming_text: str | None = None
             async for msg in client.receive_response():
-                transcript.write(
-                    json.dumps({"type": type(msg).__name__, **_jsonable(msg)}, default=str) + "\n"
-                )
+                if isinstance(msg, StreamEvent):
+                    # Narration streams as it is written; tool calls wait for their complete block.
+                    event = msg.event
+                    if event.get("type") == "content_block_start":
+                        block = event.get("content_block") or {}
+                        streaming_text = (
+                            timeline.stream_text_start() if block.get("type") == "text" else None
+                        )
+                    elif event.get("type") == "content_block_delta" and streaming_text:
+                        delta = event.get("delta") or {}
+                        if delta.get("type") == "text_delta":
+                            emit("text", {"id": streaming_text, "delta": delta.get("text", "")})
+                    continue
+                record = {"type": type(msg).__name__, "ts": time.time(), **_jsonable(msg)}
+                transcript.write(json.dumps(record, default=str) + "\n")
+                for step in timeline.feed(json.loads(json.dumps(record, default=str))):
+                    emit("step", step.to_json(show_private=False))
                 if isinstance(msg, SystemMessage) and msg.subtype == "init":
                     agent_session = msg.data.get("session_id")
-                elif isinstance(msg, AssistantMessage):
-                    for block in msg.content:
-                        if isinstance(block, TextBlock) and block.text.strip():
-                            log.append(block.text.strip())
-                        elif isinstance(block, ToolUseBlock):
-                            log.append(
-                                f"→ {block.name.removeprefix('mcp__atlas__')} {_brief(block.input)}"
-                            )
-                    emit("progress", {"text": progress_text(log)})
                 elif isinstance(msg, ResultMessage):
                     agent_session = msg.session_id or agent_session
                     if msg.is_error:
@@ -754,20 +828,32 @@ async def _run(
             else None
         )
         (session_dir / "context.json").write_text(json.dumps(context, indent=2))
+    if timeline.ended is None:
+        timeline.ended = time.time()
+    timeline.error = timeline.error or error
+    emit("summary", timeline.summary())
     if state.cards:
         emit("card", load_card(broker, state.cards[-1]))
     if error:
         emit("error", {"message": error, "session_id": session_id})
 
 
-def progress_text(log: list[str]) -> str:
-    text = "\n".join(log)
-    return text[-2500:]
-
-
-def _brief(data: dict[str, Any]) -> str:
-    text = json.dumps(data, ensure_ascii=False)
-    return text if len(text) < 120 else text[:117] + "…"
+def card_timeline(broker: Broker, card_id: str) -> dict[str, Any]:
+    """A stored dig card's steps, rebuilt from its session transcript. Excerpts from vault
+    notes are included only when the card is private."""
+    with broker.db() as con:
+        row = con.execute(
+            "SELECT s.transcript_path, c.visibility FROM card c JOIN session s USING (session_id)"
+            " WHERE c.card_id = ?",
+            [card_id],
+        ).fetchone()
+    if row is None or not row[0]:
+        raise ValueError(f"no session transcript for {card_id}")
+    path = (broker.workspace / row[0]).resolve()
+    if not path.is_relative_to((broker.workspace / "sessions").resolve()):
+        raise ValueError("bad transcript path")
+    timeline = steps.from_transcript(path, broker.vault)
+    return timeline.to_json(show_private=row[1] == "private")
 
 
 def _jsonable(msg: Any) -> dict[str, Any]:
@@ -810,3 +896,263 @@ def export_card(broker: Broker, card_id: str) -> Path:
             f"{card['body']}\n\n## Evidence\n\n{sources}\n"
         )
     return path
+
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _normalize_places(raw: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append({"place_id": item.strip(), "role": "subject"})
+        elif isinstance(item, dict) and item.get("place_id"):
+            out.append(
+                {
+                    "place_id": str(item["place_id"]).strip(),
+                    "role": str(item.get("role") or "subject"),
+                }
+            )
+    return out
+
+
+def emit_card_cli(
+    broker: Broker,
+    payload: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    supersedes: str | None = None,
+) -> dict[str, Any]:
+    """Validate and store a card from a headless CLI payload."""
+    from region_atlas.store import WorkspaceError
+
+    if not store_path(broker.workspace).exists():
+        raise WorkspaceError(f"no store at {store_path(broker.workspace)}; run `region-atlas init`")
+    session_trig: dict[str, Any] = {}
+    private = False
+    with broker.db() as con:
+        if session_id is not None:
+            srow = con.execute(
+                "SELECT trigger FROM session WHERE session_id = ?", [session_id]
+            ).fetchone()
+            if srow is None:
+                raise ValueError(f"unknown session {session_id}")
+            session_trig = (json.loads(srow[0] or "{}")).get("trigger") or {}
+            prior = con.execute(
+                "SELECT card_id, visibility FROM card WHERE session_id = ?"
+                " ORDER BY as_of DESC LIMIT 1",
+                [session_id],
+            ).fetchone()
+            if prior is not None:
+                supersedes = prior[0]
+                private = prior[1] == "private"
+        if supersedes is not None:
+            crow = con.execute(
+                "SELECT visibility FROM card WHERE card_id = ?", [supersedes]
+            ).fetchone()
+            if crow is None:
+                raise ValueError(f"no card {supersedes}")
+            private = private or crow[0] == "private"
+
+    places = _normalize_places(payload.get("places") or session_trig.get("places") or [])
+    if not places:
+        raise ValueError("a card needs at least one place")
+    start_s = str(
+        payload.get("start")
+        or payload.get("window_start")
+        or session_trig.get("start")
+        or date.today()
+    )
+    end_s = str(
+        payload.get("end") or payload.get("window_end") or session_trig.get("end") or start_s
+    )
+    trigger = Trigger.from_json(
+        {
+            "places": [p["place_id"] for p in places],
+            "layer": payload.get("layer") or session_trig.get("layer") or "research",
+            "start": start_s,
+            "end": end_s,
+            "topic": payload.get("topic") or session_trig.get("topic") or api.ALL_TOPICS,
+            "question": payload.get("question")
+            or session_trig.get("question")
+            or payload.get("title")
+            or "",
+            "corridor": payload.get("corridor") or session_trig.get("corridor"),
+        }
+    )
+    normalized = {**payload, "places": places, "evidence": payload.get("evidence") or []}
+    state = DigState(session_id, trigger, supersedes, private=private)
+    return save_card(broker, state, normalized)
+
+
+def register_view(
+    broker: Broker,
+    source_html: Path,
+    *,
+    slug: str,
+    title: str,
+    places: list[dict[str, str]],
+    summary: str | None = None,
+    layer: str | None = None,
+    window_start: date | None = None,
+    window_end: date | None = None,
+    topics: list[str] | None = None,
+    evidence: list[dict[str, str]] | None = None,
+    private: bool = False,
+    producer: str = "cli",
+) -> dict[str, Any]:
+    """Copy a standalone HTML view into `<workspace>/views/<slug>/` and index it on the map."""
+    from region_atlas.store import WorkspaceError
+
+    if not store_path(broker.workspace).exists():
+        raise WorkspaceError(f"no store at {store_path(broker.workspace)}; run `region-atlas init`")
+    if not SLUG_RE.match(slug):
+        raise ValueError("slug must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("title is required")
+    if layer is not None and layer not in api.LAYERS:
+        raise ValueError(f"unknown layer: {layer}")
+    if window_start and window_end and window_end < window_start:
+        raise ValueError("window_end is before window_start")
+    norm_places = _normalize_places(places)
+    if not norm_places:
+        raise ValueError("a view needs at least one place")
+    if not source_html.is_file():
+        raise ValueError(f"not a file: {source_html}")
+    raw = source_html.read_bytes()
+    if not raw:
+        raise ValueError("view HTML file is empty")
+    digest = hashlib.sha256(raw).hexdigest()
+
+    sources: dict[str, SourceText] = {}
+    for item in evidence or []:
+        ref = str(item.get("source") or "")
+        if ref and ref not in sources:
+            sources[ref] = fetch_source(broker, ref)
+
+    card_id = ulid()
+    view_dir = broker.workspace / "views" / slug
+    view_dir.mkdir(parents=True, exist_ok=True)
+    archive_rel = f"views/{slug}/{card_id}.html"
+
+    with broker.db() as con:
+        known = {
+            r[0]
+            for r in con.execute(
+                "SELECT entity_id FROM entity WHERE entity_type = 'place' AND list_contains(?, entity_id)",
+                [[p["place_id"] for p in norm_places]],
+            ).fetchall()
+        }
+        unknown = [p["place_id"] for p in norm_places if p["place_id"] not in known]
+        if unknown:
+            raise ValueError(f"unknown place IDs {unknown}; query the entity table for place IDs")
+        prev = con.execute(
+            "SELECT card_id, visibility FROM card"
+            " WHERE kind = 'view' AND attrs->>'slug' = ?"
+            "   AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = card.card_id)"
+            " ORDER BY as_of DESC LIMIT 1",
+            [slug],
+        ).fetchone()
+        supersedes = prev[0] if prev else None
+        is_private = private or bool(prev and prev[1] == "private")
+        report = []
+        evidence_ids = []
+        con.execute("BEGIN")
+        try:
+            for item in evidence or []:
+                src = sources.get(str(item.get("source") or ""))
+                quote = (item.get("quote") or "").strip()
+                if src is None or not quote:
+                    continue
+                eid, ok = store_evidence(
+                    con,
+                    src.source_ref,
+                    quote,
+                    src.text,
+                    claim=item.get("claim"),
+                    snapshot_path=src.snapshot,
+                )
+                is_private = is_private or src.private
+                evidence_ids.append(eid)
+                report.append(
+                    {
+                        "source": src.source_ref,
+                        "quote": quote[:80],
+                        "verified": ok,
+                        "why": None
+                        if ok
+                        else (
+                            "no readable source text"
+                            if src.text is None
+                            else "quotation not found in source"
+                        ),
+                    }
+                )
+            con.execute(
+                "INSERT INTO card (card_id, kind, layer, title, pointer, window_start, window_end,"
+                " as_of, supersedes, visibility, producer, attrs)"
+                " VALUES (?, 'view', ?, ?, ?, ?, ?, now(), ?, ?, ?, ?)",
+                [
+                    card_id,
+                    layer,
+                    clean_title,
+                    f"/views/{slug}",
+                    window_start,
+                    window_end,
+                    supersedes,
+                    "private" if is_private else "public",
+                    producer,
+                    json.dumps(
+                        {"slug": slug, "summary": summary, "sha256": digest, "file": archive_rel}
+                    ),
+                ],
+            )
+            insert_rows(
+                con,
+                "card_place",
+                [
+                    {"card_id": card_id, "place_id": p["place_id"], "role": p["role"]}
+                    for p in norm_places
+                ],
+            )
+            for topic in topics or []:
+                if con.execute("SELECT 1 FROM topic WHERE topic_id = ?", [topic]).fetchone():
+                    con.execute("INSERT OR IGNORE INTO card_topic VALUES (?, ?)", [card_id, topic])
+            insert_rows(
+                con, "card_evidence", [{"card_id": card_id, "evidence_id": e} for e in evidence_ids]
+            )
+            (broker.workspace / archive_rel).write_bytes(raw)
+            tmp_index = view_dir / f".index.{card_id}.tmp"
+            tmp_index.write_bytes(raw)
+            tmp_index.replace(view_dir / "index.html")
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return {
+        "card_id": card_id,
+        "slug": slug,
+        "pointer": f"/views/{slug}",
+        "supersedes": supersedes,
+        "visibility": "private" if is_private else "public",
+        "sha256": digest,
+        "evidence": report,
+    }
+
+
+def list_views(con: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+    """Current standalone HTML views, newest first."""
+    rows = api._rows(
+        con,
+        """
+        SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
+               c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
+               c.status, c.visibility, c.producer, c.attrs
+        FROM card c
+        WHERE c.kind = 'view' AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
+        ORDER BY c.as_of DESC, c.card_id
+        """,
+    )
+    by_id = {p["place_id"]: p for p in api.places(con)}
+    return [api.hydrate(con, r, by_id) for r in rows]

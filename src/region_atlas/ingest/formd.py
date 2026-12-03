@@ -44,6 +44,17 @@ PAGE = 100
 
 # SEC fair access allows 10 requests per second per client
 SEC_INTERVAL_S = 0.15
+# Filers that raise money for investment vehicles, not for an operating company.
+VEHICLE_ENTITY_TYPES = {"Business Trust", "Other"}
+FINANCIAL_INDUSTRIES = {
+    "Commercial Banking",
+    "Insurance",
+    "Investing",
+    "Investment Banking",
+    "Other Banking and Financial Services",
+    "Pooled Investment Fund",
+    "REITS and Finance",
+}
 
 
 @dataclass
@@ -72,10 +83,21 @@ class FormD:
     state: str | None
     zip_code: str | None
     industry: str | None
+    entity_type: str | None
     is_fund: bool
     amount_sold: float | None
     first_sale: str | None
     persons: list[Person]
+
+    @property
+    def is_company(self) -> bool:
+        """An operating company raising a round, as opposed to a pooled fund or a financial
+        vehicle such as an insurance separate account or an investment trust."""
+        return not (
+            self.is_fund
+            or self.entity_type in VEHICLE_ENTITY_TYPES
+            or self.industry in FINANCIAL_INDUSTRIES
+        )
 
 
 def _text(node: ET.Element | None, path: str) -> str | None:
@@ -119,6 +141,7 @@ def parse_primary_doc(xml: bytes) -> FormD:
         state=_text(issuer, "issuerAddress/stateOrCountry"),
         zip_code=_text(issuer, "issuerAddress/zipCode"),
         industry=_text(offering, "industryGroup/industryGroupType"),
+        entity_type=_text(issuer, "entityType"),
         is_fund=offering is not None
         and offering.find("industryGroup/investmentFundInfo") is not None,
         amount_sold=float(sold) if sold and sold.replace(".", "", 1).isdigit() else None,
@@ -146,7 +169,8 @@ def list_filings(
             data = get_json(
                 EFTS,
                 params={
-                    "forms": "D,D/A",
+                    # "D" matches originals and amendments; "D,D/A" returns amendments only.
+                    "forms": "D",
                     "dateRange": "custom",
                     "startdt": str(start),
                     "enddt": str(end),
@@ -183,11 +207,18 @@ def ingest_form_d(con: duckdb.DuckDBPyConnection, start: date, end: date) -> Rec
         return receipt
     receipt.filings = len(hits)
     events, entities, aliases, edges, places, topics = [], [], [], [], [], []
+    # A filing already stored keeps the places its document set; the listing only adds new ones.
+    known = {
+        r[0]
+        for r in con.execute("SELECT event_id FROM event WHERE source = ?", [SOURCE]).fetchall()
+    }
     for hit in hits:
         hub = _hit_hub(hubs, hit)
         if hub is None:
             continue
         receipt.in_hubs += 1
+        if event_id("sec", hit["adsh"]) in known:
+            continue
         cik = hit["ciks"][0].lstrip("0")
         org = f"org:cik:{cik}"
         name = hit["display_names"][0].split("  (CIK")[0].strip()
@@ -309,12 +340,24 @@ def apply_primary_doc(
         "UPDATE event SET event_type = ?, value = ?, unit = 'USD', currency = 'USD', value_usd = ?,"
         " value_kind = 'reported', attrs = json_merge_patch(attrs, ?) WHERE event_id = ?",
         [
-            "fund.closed" if doc.is_fund else "round.closed",
+            "round.closed" if doc.is_company else "fund.closed",
             doc.amount_sold,
             doc.amount_sold,
-            json.dumps({"enriched": True, "industry": doc.industry, "first_sale": doc.first_sale}),
+            json.dumps(
+                {
+                    "enriched": True,
+                    "industry": doc.industry,
+                    "entity_type": doc.entity_type,
+                    "first_sale": doc.first_sale,
+                }
+            ),
             eid,
         ],
+    )
+    # The listing guessed the role from the exemption items; the document decides.
+    con.execute(
+        "UPDATE event_place SET role = ? WHERE event_id = ? AND basis = 'hq'",
+        ["destination" if doc.is_company else "subject", eid],
     )
     issuer_hub = hub_for_address(hubs, doc.city, doc.state, doc.zip_code)
     edges, places = [], []
@@ -333,7 +376,7 @@ def apply_primary_doc(
         hub = hub_for_address(hubs, person.city, person.state, person.zip_code)
         if (
             is_director
-            and not doc.is_fund
+            and doc.is_company
             and hub
             and issuer_hub
             and hub.place_id != issuer_hub.place_id

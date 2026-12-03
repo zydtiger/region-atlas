@@ -8,21 +8,36 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Any
 
 import duckdb
 
 from region_atlas.ids import corridor_places
-from region_atlas.metrics import ALL_TOPICS
+from region_atlas.metrics import ALL_TOPICS, PLACE_ROLES, TOPIC_CLOSURE
 from region_atlas.store import rollup_cte
 
 LAYERS = ("research", "capital", "talent", "policy", "opinion")
-PLACE_METRICS = {"research": ["papers", "grants"], "capital": ["offerings", "capital_raised"]}
+# The first place metric sizes the map bubbles.
+PLACE_METRICS = {"research": ["papers", "grants"], "capital": ["round_usd", "rounds", "fund_usd"]}
+METRIC_LABELS = {
+    "round_usd": "raised in company rounds",
+    "rounds": "company rounds",
+    "fund_usd": "raised by funds and vehicles",
+}
 CORRIDOR_METRICS = {"capital": "capital_flow", "talent": "talent_flow", "policy": "policy_actions"}
 MAX_METRIC_CARDS = 12
 MAX_CARDS = 60
+# Default window length per layer, sized to how often each layer's events occur:
+# talent moves are yearly, policy stages are months to years apart.
+LAYER_SPANS = {
+    "research": timedelta(weeks=8),
+    "capital": timedelta(weeks=8),
+    "opinion": timedelta(weeks=8),
+    "talent": timedelta(days=3653),
+    "policy": timedelta(days=1096),
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +47,7 @@ class View:
     end: date
     topic: str = ALL_TOPICS
     zoom: float = 2.0
+    bloc: str | None = None
     bbox: tuple[float, float, float, float] = (
         -180.0,
         -85.0,
@@ -47,21 +63,30 @@ class View:
 
     @property
     def place_levels(self) -> tuple[str, ...]:
-        return {"world": ("country", "bloc"), "region": ("hub",), "hub": ("hub",)}[self.level]
+        """One place level per zoom level; blocs are a selection, never a bubble."""
+        return {"world": ("country",), "region": ("hub",), "hub": ("hub",)}[self.level]
+
+    # A bbox with west > east crosses the antimeridian (the Pacific is in the middle of the view).
 
     def crosses(self, a: dict[str, Any], b: dict[str, Any]) -> bool:
         """Whether the box spanned by two places overlaps the viewport (an arc may be in view)."""
         west, south, east, north = self.bbox
-        lons, lats = sorted((a["lon"], b["lon"])), sorted((a["lat"], b["lat"]))
-        if lons[1] - lons[0] > 180:  # the arc takes the short way across the antimeridian
-            return south <= lats[1] and lats[0] <= north
-        return lons[0] <= east and west <= lons[1] and lats[0] <= north and south <= lats[1]
+        lats = sorted((a["lat"], b["lat"]))
+        if lats[0] > north or lats[1] < south:
+            return False
+        lo, hi = sorted((a["lon"], b["lon"]))
+        if hi - lo > 180:  # the arc takes the short way across the antimeridian
+            lo, hi = hi, lo + 360
+        east = east if west <= east else east + 360
+        return any(lo <= east + k and west + k <= hi for k in (-360, 0, 360))
 
     def contains(self, lat: float | None, lon: float | None) -> bool:
         if lat is None or lon is None:
             return False
         west, south, east, north = self.bbox
-        return south <= lat <= north and west <= lon <= east
+        if not south <= lat <= north:
+            return False
+        return west <= lon <= east if west <= east else (lon >= west or lon <= east)
 
 
 def _rows(
@@ -81,15 +106,47 @@ def latest_week(con: duckdb.DuckDBPyConnection) -> date:
 
 def meta(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     topics = _rows(con, "SELECT topic_id, parent, label FROM topic ORDER BY topic_id")
-    last = latest_week(con)
+    windows = layer_windows(con)
+    blocs = _rows(
+        con,
+        "SELECT entity_id AS place_id, name FROM entity WHERE entity_type = 'place' AND kind = 'bloc'"
+        " AND redirect_to IS NULL ORDER BY name",
+    )
     return {
         "layers": LAYERS,
         "topics": [{"topic_id": ALL_TOPICS, "parent": None, "label": "All topics"}, *topics],
-        "default_window": {
-            "start": str(last - timedelta(weeks=7)),
-            "end": str(last + timedelta(days=6)),
-        },
+        "default_window": {k: windows["research"][k] for k in ("start", "end")},
+        "layer_windows": windows,
+        "blocs": blocs,
     }
+
+
+def layer_windows(con: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]]:
+    """Per layer: a default window ending at the layer's latest data (never after the latest
+    ingested week), and the first and last dates of its data."""
+    week_end = latest_week(con) + timedelta(days=6)
+    ranges = {
+        layer: (first, last)
+        for layer, first, last in con.execute(
+            "SELECT t.layer, min(e.occurred_at), max(e.occurred_at) FROM event e"
+            " JOIN event_type t USING (event_type) WHERE e.derivation <> 'inferred'"
+            " AND e.superseded_by IS NULL GROUP BY t.layer"
+        ).fetchall()
+    }
+    series = con.execute("SELECT min(ts)::DATE, max(ts)::DATE FROM series").fetchone()
+    if series and series[0]:
+        ranges.setdefault("opinion", series)
+    out: dict[str, dict[str, Any]] = {}
+    for layer in LAYERS:
+        first, last = ranges.get(layer, (None, None))
+        end = min(last, week_end) if last else week_end
+        out[layer] = {
+            "start": str(end - LAYER_SPANS[layer]),
+            "end": str(end),
+            "first": str(first) if first else None,
+            "last": str(last) if last else None,
+        }
+    return out
 
 
 def places(con: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
@@ -119,18 +176,21 @@ def ancestors(con: duckdb.DuckDBPyConnection, place_ids: list[str], on: date) ->
     return {r[0] for r in rows}
 
 
-def periods(view: View) -> tuple[str, list[tuple[date, date]]]:
+def periods(view: View, precision: str = "day") -> tuple[str, list[tuple[date, date]]]:
     """Grain and (start, end) periods for the window: weeks up to half a year, then months,
-    then quarters, so a multi-year window stays readable."""
+    then quarters, so a multi-year window stays readable. Events known only to the year
+    (`precision` "year") get yearly periods, so they do not read as one spike per January."""
     days = (view.end - view.start).days
     grain = "week" if days <= 183 else "month" if days <= 3 * 366 else "quarter"
+    if precision == "year":
+        grain = "year"
     if grain == "week":
         cur = view.start - timedelta(days=view.start.weekday())
     else:
-        month = view.start.month if grain == "month" else 3 * ((view.start.month - 1) // 3) + 1
-        cur = date(view.start.year, month, 1)
+        month = 3 * ((view.start.month - 1) // 3) + 1 if grain == "quarter" else 1
+        cur = date(view.start.year, view.start.month if grain == "month" else month, 1)
     out = []
-    step = {"week": 0, "month": 1, "quarter": 3}[grain]
+    step = {"week": 0, "month": 1, "quarter": 3, "year": 12}[grain]
     while cur <= view.end:
         if grain == "week":
             nxt = cur + timedelta(weeks=1)
@@ -155,7 +215,7 @@ def _metric_series(
     """
     if not scope_ids:
         return {}
-    grain, spans = periods(view)
+    grain, spans = periods(view, _precision(con, metric_id))
     rows = _rows(
         con,
         """
@@ -163,11 +223,25 @@ def _metric_series(
         WHERE metric_id = ? AND grain = ? AND counting = ? AND topic_id = ?
           AND period_start BETWEEN ? AND ? AND list_contains(?, scope_id)
         """,
-        [metric_id, grain, counting, view.topic, spans[0][0], spans[-1][0], scope_ids],
+        [
+            metric_id,
+            STORED_GRAIN.get(grain, grain),
+            counting,
+            view.topic,
+            spans[0][0],
+            spans[-1][1],
+            scope_ids,
+        ],
     )
+    # Year periods are summed from the stored quarters.
     found: dict[tuple[str, str], dict[date, dict[str, Any]]] = {}
     for row in rows:
-        found.setdefault((row["scope_id"], row["direction"]), {})[row["period_start"]] = row
+        period = next(p for p, e in spans if p <= row["period_start"] <= e)
+        cell = found.setdefault((row["scope_id"], row["direction"]), {}).setdefault(
+            period, {"value": 0.0, "gap": False}
+        )
+        cell["value"] += row["value"]
+        cell["gap"] = cell["gap"] or row["coverage"] == "gap"
     gaps, covered = _coverage(con, metric_id, spans)
     series: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for key, by_period in found.items():
@@ -178,11 +252,52 @@ def _metric_series(
                 "value": by_period[p]["value"]
                 if p in by_period
                 else (0.0 if p in covered else None),
-                "gap": (by_period[p]["coverage"] == "gap") if p in by_period else p in gaps,
+                "gap": by_period[p]["gap"] if p in by_period else p in gaps,
             }
             for p, _ in spans
         ]
     return series
+
+
+# The metric table has no year grain; year periods sum its quarters.
+STORED_GRAIN = {"year": "quarter"}
+
+
+def _precision(con: duckdb.DuckDBPyConnection, metric_id: str) -> str:
+    """ "year" when every event behind the metric is known only to the year, else "day"."""
+    row = con.execute(
+        "SELECT bool_and(e.time_precision = 'year') FROM event e JOIN metric_def d"
+        " ON list_contains(d.event_types, e.event_type) WHERE d.metric_id = ?",
+        [metric_id],
+    ).fetchone()
+    return "year" if row and row[0] else "day"
+
+
+def previous_view(view: View, precision: str = "day") -> View:
+    """The window of equal length that ends just before the first period of `view`."""
+    _, spans = periods(view, precision)
+    end = spans[0][0] - timedelta(days=1)
+    return replace(view, start=end - (view.end - view.start), end=end)
+
+
+def _previous_totals(
+    con: duckdb.DuckDBPyConnection,
+    metric_id: str,
+    scope_ids: list[str],
+    view: View,
+    counting: str = "fractional",
+) -> dict[str, float | None]:
+    """Per scope, the total over the previous window of equal length. All None when a period
+    of it has a source gap or was never ingested: no change against a partial baseline."""
+    prev = previous_view(view, _precision(con, metric_id))
+    _, spans = periods(prev, _precision(con, metric_id))
+    gaps, covered = _coverage(con, metric_id, spans)
+    if gaps or not all(p in covered for p, _ in spans):
+        return dict.fromkeys(scope_ids)
+    out: dict[str, float | None] = dict.fromkeys(scope_ids, 0.0)
+    for (scope, _), pts in _metric_series(con, metric_id, scope_ids, prev, counting).items():
+        out[scope] = (out[scope] or 0.0) + sum(p["value"] or 0.0 for p in pts)
+    return out
 
 
 def _coverage(
@@ -219,11 +334,13 @@ def map_layer(con: duckdb.DuckDBPyConnection, view: View) -> dict[str, Any]:
         totals = {
             scope: sum(pt["value"] or 0.0 for pt in pts) for (scope, _), pts in series.items()
         }
+    members = bloc_members(con, view, [p["place_id"] for p in shown])
     features = [
         {
             **p,
             "value": round(totals.get(p["place_id"], 0.0), 2),
             "metric": metric_ids[0] if metric_ids else None,
+            "in_bloc": p["place_id"] in members,
         }
         for p in shown
     ]
@@ -239,13 +356,20 @@ def map_layer(con: duckdb.DuckDBPyConnection, view: View) -> dict[str, Any]:
     }
 
 
+def bloc_members(con: duckdb.DuckDBPyConnection, view: View, place_ids: list[str]) -> set[str]:
+    """Places among `place_ids` that belong to the selected bloc on the window's end date."""
+    if not view.bloc:
+        return set()
+    return {p for p in place_ids if view.bloc in ancestors(con, [p], view.end)}
+
+
 def _corridor_values(
     con: duckdb.DuckDBPyConnection, view: View, by_id: dict[str, Any]
 ) -> list[dict[str, Any]]:
     metric_id = CORRIDOR_METRICS.get(view.layer)
     if metric_id is None:
         return []
-    grain, spans = periods(view)
+    grain, spans = periods(view, _precision(con, metric_id))
     rows = _rows(
         con,
         """
@@ -254,7 +378,7 @@ def _corridor_values(
           AND period_start BETWEEN ? AND ?
         GROUP BY scope_id, direction
         """,
-        [metric_id, grain, view.topic, spans[0][0], spans[-1][0]],
+        [metric_id, STORED_GRAIN.get(grain, grain), view.topic, spans[0][0], spans[-1][1]],
     )
     out: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -302,7 +426,9 @@ def cards(con: duckdb.DuckDBPyConnection, view: View) -> list[dict[str, Any]]:
     by_id = {p["place_id"]: p for p in all_places}
     visible = [p["place_id"] for p in all_places if view.contains(p["lat"], p["lon"])]
     focus = [p for p in visible if by_id[p]["level"] in view.place_levels] or visible
-    out = _metric_cards(con, view, focus, by_id)
+    bloc = [view.bloc] if view.bloc and view.bloc in by_id else []
+    out = _metric_cards(con, view, bloc, by_id) if bloc else []
+    out += _metric_cards(con, view, focus, by_id)
     out += _corridor_cards(con, view, by_id)
     if view.layer == "policy":
         out += instrument_cards(con, view, sorted(ancestors(con, visible, view.end)), by_id)
@@ -320,6 +446,7 @@ def _metric_cards(
         unit = con.execute(
             "SELECT unit FROM metric_def WHERE metric_id = ?", [metric_id]
         ).fetchone()
+        previous = _previous_totals(con, metric_id, scope_ids, view)
         for (scope, _), pts in _metric_series(con, metric_id, scope_ids, view).items():
             total = sum(p["value"] or 0.0 for p in pts)
             out.append(
@@ -327,17 +454,20 @@ def _metric_cards(
                     "card_id": f"metric:{metric_id}:{scope}",
                     "kind": "metric",
                     "layer": view.layer,
-                    "title": f"{by_id[scope]['name']} · {metric_id.replace('_', ' ')}",
+                    "title": f"{by_id[scope]['name']} · {METRIC_LABELS.get(metric_id, metric_id.replace('_', ' '))}",
                     "metric": metric_id,
                     "unit": unit[0] if unit else "",
                     "value": round(total, 2),
+                    "previous": previous.get(scope),
                     "series": pts,
                     "gap": any(p["gap"] for p in pts),
                     "places": [{**by_id[scope], "role": "subject"}],
                     "topic": view.topic,
                 }
             )
-    out.sort(key=lambda c: -float(c["value"]))
+    # The layer's headline metric first (company rounds before funds), then the largest values.
+    order = PLACE_METRICS.get(view.layer, [])
+    out.sort(key=lambda c: (order.index(c["metric"]), -float(c["value"])))
     return out[:MAX_METRIC_CARDS]
 
 
@@ -348,7 +478,9 @@ def _corridor_cards(
     if metric_id is None:
         return []
     out = []
-    series = _metric_series(con, metric_id, _corridor_ids(con, metric_id), view, counting="whole")
+    corridor_ids = _corridor_ids(con, metric_id)
+    series = _metric_series(con, metric_id, corridor_ids, view, counting="whole")
+    previous = _previous_totals(con, metric_id, corridor_ids, view, counting="whole")
     merged: dict[str, dict[str, Any]] = {}
     flows: dict[str, dict[tuple[str, str], float]] = defaultdict(dict)
     for (scope, direction), pts in series.items():
@@ -367,6 +499,7 @@ def _corridor_cards(
                 "metric": metric_id,
                 "corridor_id": scope,
                 "value": 0.0,
+                "previous": previous.get(scope),
                 "series": [dict(p) for p in pts],
                 "directions": {},
                 "gap": False,
@@ -544,6 +677,35 @@ def stored_cards(
     return [hydrate(con, row, by_id) for row in rows]
 
 
+def unplaced_cards(
+    con: duckdb.DuckDBPyConnection, view: View, q: str = "", limit: int = MAX_CARDS
+) -> dict[str, Any]:
+    """Cards on the layer and window that carry no place, matched against `q` in title,
+    question, and summary. They never reach the map, so this list is how they are found."""
+    where = """
+        FROM card c
+        WHERE NOT EXISTS (SELECT 1 FROM card_place cp WHERE cp.card_id = c.card_id)
+          AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
+          AND (c.layer IS NULL OR c.layer = ?)
+          AND (c.window_end IS NULL OR c.window_end >= ?)
+          AND (c.window_start IS NULL OR c.window_start <= ?)
+          AND (? = '' OR concat_ws(' ', c.title, c.question, c.attrs) ILIKE '%' || ? || '%')
+    """
+    params = [view.layer, view.start, view.end, q, q]
+    row = con.execute(f"SELECT count(*) {where}", params).fetchone()
+    rows = _rows(
+        con,
+        f"""
+        SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
+               c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
+               c.status, c.visibility, c.producer, c.attrs
+        {where} ORDER BY c.as_of DESC, c.card_id LIMIT ?
+        """,
+        [*params, limit],
+    )
+    return {"count": int(row[0]) if row else 0, "cards": [hydrate(con, r) for r in rows]}
+
+
 def hydrate(
     con: duckdb.DuckDBPyConnection, row: dict[str, Any], by_id: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -597,3 +759,251 @@ def staleness(con: duckdb.DuckDBPyConnection, card_id: str) -> int:
         [card_id],
     ).fetchone()
     return int(row[0]) if row else 0
+
+
+# ---------- drill-down: profile and events behind a number ----------
+
+# Entity groups a place profile ranks, per layer: (label, entity type, event roles).
+PROFILE_GROUPS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
+    "research": [
+        ("Institutions", "org", ("affiliation", "recipient")),
+        ("People", "person", ("author",)),
+    ],
+    "capital": [("Issuers", "org", ("issuer",)), ("People", "person", ("executive", "director"))],
+    "talent": [("People who moved", "person", ("subject",))],
+    "policy": [("Issuers", "org", ("issuer",)), ("Listed entities", "org", ("subject",))],
+}
+PROFILE_ROWS = 8
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What a drill-down is about: a place or a corridor, optionally one metric and one entity."""
+
+    place: str | None = None
+    corridor: str | None = None
+    metric: str | None = None
+    entity: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.place is None) == (self.corridor is None):
+            raise ValueError("give exactly one of place or corridor")
+
+
+def _scoped_sql(view: View, scope: Scope, start: date, end: date) -> tuple[str, list[Any]]:
+    """A `WITH` clause ending in `scoped(event_id, weight)`: current, non-inferred events of the
+    layer (or of the metric's types and derivations) in the topic and dates, on the scope.
+
+    A place counts events the way its place metrics do (subject, issuer, destination) on the
+    layers that have place metrics, and through any role elsewhere; `weight` is the place's
+    fractional share. A corridor counts events running between its two ends, weight 1.
+    """
+    params: list[Any] = []
+    if scope.place:
+        roles = PLACE_ROLES if view.layer in PLACE_METRICS or scope.metric else None
+        hits = (
+            "SELECT event_id, max(weight) AS weight FROM event_scope WHERE scope_id = ?"
+            + (" AND list_contains(?, role)" if roles else "")
+            + " GROUP BY event_id"
+        )
+        params += [scope.place, *([list(roles)] if roles else [])]
+    else:
+        a, b = corridor_places(scope.corridor or "")
+        hits = """
+            SELECT o.event_id, 1.0::DOUBLE AS weight FROM event_scope o
+            JOIN event_scope d ON d.event_id = o.event_id
+            WHERE ((o.role = 'origin' AND d.role = 'destination') OR (o.role = 'issuer' AND d.role = 'target'))
+              AND ((o.scope_id = ? AND d.scope_id = ?) OR (o.scope_id = ? AND d.scope_id = ?))
+            GROUP BY o.event_id
+        """
+        params += [a, b, b, a]
+    kind = (
+        "list_contains(d.event_types, e.event_type) AND list_contains(d.derivations, e.derivation)"
+        if scope.metric
+        else "t.layer = ?"
+    )
+    sql = f"""
+        WITH RECURSIVE {rollup_cte()}, {TOPIC_CLOSURE},
+        hits AS ({hits}),
+        scoped AS (
+            SELECT h.event_id, h.weight FROM hits h
+            JOIN event e ON e.event_id = h.event_id
+            JOIN event_type t ON t.event_type = e.event_type
+            {"JOIN metric_def d ON d.metric_id = ?" if scope.metric else ""}
+            WHERE e.derivation <> 'inferred' AND e.superseded_by IS NULL
+              AND e.occurred_at BETWEEN ? AND ? AND {kind}
+              AND EXISTS (SELECT 1 FROM event_topics et WHERE et.event_id = e.event_id AND et.topic_id = ?)
+              AND (? IS NULL OR EXISTS (SELECT 1 FROM event_entity ee
+                                        WHERE ee.event_id = e.event_id AND ee.entity_id = ?))
+        )
+    """
+    params += [*([scope.metric] if scope.metric else []), start, end]
+    params += [] if scope.metric else [view.layer]
+    params += [view.topic, scope.entity, scope.entity]
+    return sql, params
+
+
+def events(
+    con: duckdb.DuckDBPyConnection,
+    view: View,
+    scope: Scope,
+    start: date | None = None,
+    end: date | None = None,
+    offset: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """The events behind a number, newest first, paged. `start`/`end` narrow the window to one
+    period. `weight` is the scope's share of the event, so weights sum to the metric's value."""
+    with_sql, params = _scoped_sql(view, scope, start or view.start, end or view.end)
+    total = con.execute(
+        f"{with_sql} SELECT count(*), sum(s.weight), sum(s.weight * e.value_usd) FROM scoped s"
+        " JOIN event e USING (event_id)",
+        params,
+    ).fetchone()
+    rows = _rows(
+        con,
+        f"""{with_sql}
+        SELECT e.event_id, e.event_type, coalesce(e.title, e.event_type) AS title,
+               e.occurred_at::VARCHAR AS date, e.time_precision, e.value_usd, e.source,
+               e.source_url, round(s.weight, 3) AS weight
+        FROM scoped s JOIN event e USING (event_id)
+        ORDER BY e.occurred_at DESC, e.event_id LIMIT ? OFFSET ?
+        """,
+        [*params, limit, offset],
+    )
+    for row in rows:
+        if not str(row["source_url"] or "").startswith(("http://", "https://")):
+            row["source_url"] = None
+    return {
+        "total": int(total[0]) if total else 0,
+        "weight": round(total[1] or 0.0, 2) if total else 0.0,
+        "usd": round(total[2], 2) if total and total[2] is not None else None,
+        "events": rows,
+    }
+
+
+def profile(con: duckdb.DuckDBPyConnection, view: View, place_id: str) -> dict[str, Any]:
+    """Who and what is behind a place on the layer: its top entities per group and its top
+    topics, each against the previous window of equal length. Computed from the store only."""
+    prev = previous_view(view)
+    with_sql, params = _scoped_sql(view, Scope(place=place_id), prev.start, view.end)
+    usd = view.layer == "capital"
+    groups = []
+    for label, entity_type, roles in PROFILE_GROUPS.get(view.layer, []):
+        # An event's share is split evenly among its entities of the group (fractional works).
+        rows = _rows(
+            con,
+            f"""{with_sql},
+            members AS (
+                SELECT ee.event_id, ee.entity_id FROM event_entity ee
+                JOIN entity x ON x.entity_id = ee.entity_id
+                WHERE x.entity_type = ? AND list_contains(?, ee.role)
+                GROUP BY ALL
+            ),
+            shares AS (
+                SELECT m.event_id, m.entity_id, e.value_usd, e.occurred_at >= ? AS cur,
+                       s.weight / count(*) OVER (PARTITION BY m.event_id) AS share
+                FROM members m JOIN scoped s USING (event_id) JOIN event e USING (event_id)
+            )
+            SELECT sh.entity_id, x.name,
+                   sum(sh.share) FILTER (WHERE sh.cur) AS score,
+                   sum(sh.share) FILTER (WHERE NOT sh.cur) AS previous,
+                   sum(sh.share * sh.value_usd) FILTER (WHERE sh.cur) AS usd,
+                   count(*) FILTER (WHERE sh.cur) AS events
+            FROM shares sh JOIN entity x ON x.entity_id = sh.entity_id
+            GROUP BY ALL HAVING bool_or(sh.cur)
+            ORDER BY {"usd DESC NULLS LAST" if usd else "score DESC"}, sh.entity_id
+            LIMIT ?
+            """,
+            [*params, entity_type, list(roles), view.start, PROFILE_ROWS],
+        )
+        groups.append({"label": label, "rows": [_rounded(r) for r in rows]})
+    topics = _rows(
+        con,
+        f"""{with_sql},
+        weights AS (
+            SELECT s.event_id, s.weight, e.occurred_at >= ? AS cur FROM scoped s JOIN event e USING (event_id)
+        )
+        SELECT et.topic_id, tp.label,
+               sum(w.weight * et.weight) FILTER (WHERE w.cur) AS score,
+               sum(w.weight * et.weight) FILTER (WHERE NOT w.cur) AS previous,
+               (SELECT sum(weight) FROM weights WHERE cur) AS total,
+               (SELECT sum(weight) FROM weights WHERE NOT cur) AS previous_total
+        FROM weights w JOIN event_topic et USING (event_id) JOIN topic tp ON tp.topic_id = et.topic_id
+        GROUP BY ALL HAVING sum(w.weight) FILTER (WHERE w.cur) > 0
+        ORDER BY score DESC, et.topic_id LIMIT ?
+        """,
+        [*params, view.start, PROFILE_ROWS],
+    )
+    for t in topics:
+        t["share"] = round(t["score"] / t["total"], 3) if t["total"] else None
+        t["previous_share"] = (
+            round((t["previous"] or 0.0) / t["previous_total"], 3) if t["previous_total"] else None
+        )
+    return {
+        "place_id": place_id,
+        "layer": view.layer,
+        "window": [str(view.start), str(view.end)],
+        "previous_window": [str(prev.start), str(prev.end)],
+        "previous_missing": _uncovered_sources(con, with_sql, params, prev),
+        "groups": groups,
+        "topics": [_rounded(t) for t in topics],
+    }
+
+
+def _uncovered_sources(
+    con: duckdb.DuckDBPyConnection, with_sql: str, params: list[Any], prev: View
+) -> list[str]:
+    """Sources of the scoped events that were not ingested over all of the previous window, or
+    reported a gap in it: their "previous" values are unknown, not zero."""
+    sources = [
+        r[0]
+        for r in con.execute(
+            f"{with_sql} SELECT DISTINCT e.source FROM scoped s JOIN event e USING (event_id)"
+            " ORDER BY 1",
+            params,
+        ).fetchall()
+    ]
+    missing = []
+    for source in sources:
+        gap = con.execute(
+            "SELECT count(*) FROM source_gap WHERE source = ? AND period_start <= ? AND period_end >= ?",
+            [source, prev.end, prev.start],
+        ).fetchone()
+        windows = con.execute(
+            "SELECT period_start, period_end FROM ingest_window WHERE source = ?"
+            " AND period_start <= ? AND period_end >= ? ORDER BY period_start",
+            [source, prev.end, prev.start],
+        ).fetchall()
+        reached = prev.start
+        for start, end in windows:
+            if start > reached:
+                break
+            reached = max(reached, end + timedelta(days=1))
+        if (gap and gap[0]) or reached <= prev.end:
+            missing.append(source)
+    return missing
+
+
+def _rounded(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: round(v, 3) if isinstance(v, float) else v for k, v in row.items()}
+
+
+def sessions(con: duckdb.DuckDBPyConnection, q: str = "", limit: int = 200) -> dict[str, Any]:
+    """Every current dig card, newest first, matched against `q`: the way back to an earlier
+    conversation wherever its places are."""
+    rows = _rows(
+        con,
+        """
+        SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
+               c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
+               c.status, c.visibility, c.producer, c.attrs
+        FROM card c
+        WHERE c.kind = 'dig' AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
+          AND (? = '' OR concat_ws(' ', c.title, c.question, c.attrs) ILIKE '%' || ? || '%')
+        ORDER BY c.as_of DESC, c.card_id LIMIT ?
+        """,
+        [q, q, limit],
+    )
+    by_id = {p["place_id"]: p for p in places(con)}
+    return {"cards": [hydrate(con, r, by_id) for r in rows]}

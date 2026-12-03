@@ -13,9 +13,15 @@
     <strong class="brand">Region Atlas</strong>
     <nav class="layers" id="layers" aria-label="Layer"></nav>
     <label class="field">Topic <select id="topic"></select></label>
+    <label class="field">Bloc <select id="bloc"><option value="">none</option></select></label>
     <label class="field">From <input type="date" id="start"></label>
     <label class="field">To <input type="date" id="end"></label>
+    <span class="presets" id="presets" role="group" aria-label="Window presets">
+      <button type="button" data-preset="4w" title="Last 4 weeks of this layer's data">4w</button><button type="button" data-preset="12w" title="Last 12 weeks of this layer's data">12w</button><button type="button" data-preset="1y" title="Last year of this layer's data">1y</button><button type="button" data-preset="all" title="All of this layer's data">all</button>
+    </span>
     <button type="button" id="box-mode" class="ghost" title="Draw a box on the map to dig into a region">Box dig</button>
+    <button type="button" id="sessions-toggle" class="ghost" title="Every dig session, newest first">Sessions</button>
+    <span class="vault" id="vault"></span>
   </header>
   <main class="panes">
     <section class="map-pane">
@@ -27,6 +33,9 @@
       <div id="stream"></div>
     </section>
   </main>
+  <script src="/static/marked.umd.js"></script>
+  <script src="/static/purify.min.js"></script>
+  <script src="/static/markdown.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
