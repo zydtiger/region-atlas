@@ -18,7 +18,7 @@ Pass the root `--json` flag (`region-atlas --json <command> ...`) whenever struc
   - Cards and views are never edited in place; updates set `supersedes` to replace the older card ID while keeping history intact.
   - `verified = true` on an evidence row is set strictly by `evidence.locate` matching at least 12 letters/digits verbatim in the fetched source snapshot or note. Paraphrases fail verification.
   - Referencing any file under `--vault` marks the resulting card `private`, and any later refresh or superseding card inherits `private`.
-- **Notes vault handoff:** When a task needs `--vault` (read-only personal notes context) or `--dir` (`card export` draft target), resolve the host's vault root and `Encounters` folder through the active notes-routing skill (such as `obsidian-notes`) or explicit user instructions—never guess or hardcode personal filesystem paths.
+- **Notes vault handoff:** When a task needs `--vault` (read-only personal notes context) or `--dir` (`card export` draft target), resolve the vault root and draft export directory from caller instructions or active workspace conventions—never guess or hardcode personal filesystem paths.
 
 ## Core commands
 
@@ -51,7 +51,7 @@ Emit a structured regional synthesis card with verbatim-checked quotations (from
 ```bash
 region-atlas --json card emit --file card.json [--vault /path/to/vault] [--supersedes <old_card_id>]
 region-atlas --json card show <card_id>
-region-atlas card export <card_id> --dir /path/to/Encounters
+region-atlas card export <card_id> --dir /path/to/drafts
 ```
 
 `card.json` schema:
@@ -86,7 +86,7 @@ Always check the returned `evidence[].verified` booleans in the `--json` output 
 
 ### 4. Run multi-model dig investigations (`dig`)
 
-Delegate an end-to-end regional investigation through `agent-run`:
+Delegate an end-to-end regional investigation through the configured multi-model runner (`agent-run` by default, overridable via `$REGION_ATLAS_AGENT_CMD`):
 
 ```bash
 region-atlas --json dig \
@@ -118,7 +118,7 @@ region-atlas --json view list
 ### 6. Serve the local map and sandboxed views
 
 ```bash
-region-atlas serve [--host 127.0.0.1] [--port 8765] [--vault /path/to/vault] [--export-dir /path/to/Encounters]
+region-atlas serve [--host 127.0.0.1] [--port 8765] [--vault /path/to/vault] [--export-dir /path/to/drafts]
 ```
 
 Serves the MapLibre + card-stream UI at `http://127.0.0.1:8765` and serves registered HTML artifacts at `/views/<slug>` inside an isolated `Content-Security-Policy: sandbox` origin.

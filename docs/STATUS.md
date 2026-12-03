@@ -12,11 +12,11 @@ Updated 2026-12-02. Live data directory: `~/.local/share/region-atlas` (`$XDG_DA
 | 5 Policy | Done. 102 stage events on 54 instruments (Federal Register by RIN, EUR-Lex) and 591 Entity List additions; RIN 0694-AI94 shows its stage sequence on the US and China view and on the US-China corridor | `tests/test_api.py` |
 | 6 Opinion | Partly done. Prediction-market prices (5 contracts, 1,085 daily points) show as market cards. A separate social-digest config is prepared but not run; `opinion.signal` import is not written | |
 | 7 Scheduling | Not started; waits for approval. `region-atlas refresh` is the single command a task would run; one live run over 21 days finished in 76 s with every source succeeding | |
-| Validation | 43 tests and the browser Markdown check (`tests/web/markdown_check.js`), `ruff check`, and `mypy` pass. Headless `sql`, `card`, and `view` CLIs plus sandboxed `/views/<slug>` serving are covered by `tests/test_cli_cards_views.py`. A rerun now clears every earlier gap of the same producer inside its window, not only one with the identical window. An independent review found 11 defects (coverage, gap clearing, DNS rebinding, evidence sources, private refresh, double counting, truncation, lookup, corridor direction, export race); all are fixed | `tests/` | |
+| Validation | 46 tests and the browser Markdown check (`tests/web/markdown_check.js`), `ruff check`, `mypy`, and `nix build` pass. Headless `sql`, `card`, and `view` CLIs plus sandboxed `/views/<slug>` serving are covered by `tests/test_cli_cards_views.py`. A rerun now clears every earlier gap of the same producer inside its window, not only one with the identical window. An independent review found 11 defects (coverage, gap clearing, DNS rebinding, evidence sources, private refresh, double counting, truncation, lookup, corridor direction, export race); all are fixed | `tests/` | |
 
 ## Known gaps
 
-- OpenAlex runs with the workspace's API key ($1 a day) and cursor paging, so large windows no
+- When `OPENALEX_API_KEY` is configured, OpenAlex uses cursor paging so large windows no
   longer stop at 10,000 works. Without a key the job falls back to basic paging and that limit.
 - research-digest reported gaps for `arxiv cs.LG` (2026-10-26 run) and `preprints`
   (2026-11-02 run); World paper counts for those weeks carry the gap mark.

@@ -26,7 +26,7 @@ def test_timeline_pairs_calls_with_results_and_keeps_failures_visible(tmp_path: 
     vault = tmp_path / "vault"
     vault.mkdir()
     tl = steps.Timeline(vault)
-    note = str(vault / "People" / "Lab Watchlist.md")
+    note = str(vault / "People" / "Watchlist.md")
     records = [
         _tool("a", "mcp__atlas__query_store", {"sql": "SELECT * FROM event JOIN event_place"}, 0.0),
         _result("a", [{"type": "text", "text": json.dumps([{"n": 1}, {"n": 2}])}], 1.5),
@@ -63,7 +63,7 @@ def test_timeline_pairs_calls_with_results_and_keeps_failures_visible(tmp_path: 
     assert by_id["b"]["detail"]["results"] == 2
     assert (by_id["c"]["label"], by_id["c"]["status"]) == ("Read www.nih.gov", "failed")
     assert by_id["c"]["detail"]["error"] == "403 Forbidden"
-    assert by_id["d"]["label"] == "Read note Lab Watchlist.md"
+    assert by_id["d"]["label"] == "Read note Watchlist.md"
     assert "excerpt" not in by_id["d"]["detail"] and by_id["d"]["private"]
     assert tl.to_json(show_private=True)["steps"][3]["detail"]["excerpt"] == "secret plans"
     assert by_id["e"]["label"] == "Stored the card; 1 of 2 quotations verified"

@@ -13,7 +13,7 @@ def broker(tmp_path: Path) -> dig.Broker:
     workspace, vault = tmp_path / "ws", tmp_path / "vault"
     init_workspace(workspace)
     vault.mkdir()
-    (vault / "Lab Watch - X.md").write_text(
+    (vault / "Notes - Lab X.md").write_text(
         "2026-11-01: The lab moved its imaging group to Shenzhen Bay."
     )
     return dig.Broker(workspace, vault=vault)
@@ -46,7 +46,7 @@ def test_query_store_is_read_only(broker: dig.Broker) -> None:
 
 def test_save_card_verifies_quotes_and_marks_vault_cards_private(broker: dig.Broker) -> None:
     assert broker.vault is not None
-    note = str(broker.vault / "Lab Watch - X.md")
+    note = str(broker.vault / "Notes - Lab X.md")
     state = dig.DigState("S1", _trigger(), None)
     report = dig.save_card(
         broker,
@@ -227,7 +227,7 @@ def test_dig_run_streams_fallback_verifies_quotes_and_marks_vault_touch_private(
     import sys
 
     assert broker.vault is not None
-    note = str(broker.vault / "Lab Watch - X.md")
+    note = str(broker.vault / "Notes - Lab X.md")
     card_json = {
         "title": "Shenzhen imaging update",
         "summary": "Group moved to Shenzhen Bay.",

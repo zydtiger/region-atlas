@@ -988,7 +988,7 @@ async function dig(trigger, opts = {}) {
 }
 
 async function exportCard(c) {
-  if (!confirm("Write this card as a draft into the vault's 🧠Encounters folder?")) return;
+  if (!confirm("Write this card as a draft into the configured export directory?")) return;
   const r = await fetch("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card_id: c.card_id }) }).then((r) => r.json());
   alert(r.path ? `Draft written: ${r.path}` : `Export failed: ${r.error}`);
 }

@@ -9,8 +9,8 @@
   commands use those XDG locations directly without a `--workspace` flag; tests isolate state
   through `XDG_DATA_HOME` and `XDG_CONFIG_HOME`.
 - `papers-cli`, `research-digest`, `social-digest`, and `finresearch` are consumed at their
-  artifact boundary only. Never modify them, and never parse or index the Obsidian vault: vault
-  content reaches the store only as private cards from a dig session.
+  artifact boundary only. Never modify them, and never parse or index an attached notes vault:
+  vault content reaches the store only as private cards from a dig session.
 - Keep personal paths, contact details, and credentials out of tracked files. Ingest jobs send no
   contact details; `OPENALEX_API_KEY` and `SEC_USER_AGENT` are read from `$XDG_CONFIG_HOME/region-atlas/env` or the environment when set.
 
@@ -53,6 +53,17 @@ anonymous budget is per IP and small), so do not run them in tests.
   authorization.
 - Commit subjects use `prefix: imperative summary` with a lowercase first word and no trailing
   period. Prefixes: `feat`, `fix`, `docs`, `refactor`, `test`, `build`, `chore`.
+
+## Releases
+
+Versions are `0.x` under active development: breaking changes are expected between releases. A
+release is an annotated `vX.Y.Z` tag matching the `pyproject.toml` version, with a GitHub Release
+whose notes summarize the changes. Nothing is published to PyPI. The GitHub ruleset
+`Protect release tags` protects `refs/tags/v*` against deletion, updates, and non-fast-forward
+changes. To release from a clean `main` synchronized with `origin/main`: bump the version in
+`pyproject.toml`, run `uv lock`, commit both files, run validation (`ruff`, `mypy`, `pytest`, and
+`nix build`), tag that commit, push the tag, and publish the GitHub Release from it. Never move a
+published tag. Each release needs its own explicit authorization.
 
 ## Documentation
 

@@ -10,12 +10,12 @@ No code exists yet. This note records the design as discussed on 2026-11-10.
 
 ## Decisions
 
-- Standalone project under `~/Code/Devs`, not inside the vault. The dashboard does not index or parse the vault. Vault content reaches it only through a local agent session started from the dashboard.
+- Standalone project outside the notes vault. The dashboard does not index or parse the vault. Vault content reaches it only through a local agent session started from the dashboard.
 - Existing CLIs and automations are reused at the artifact boundary. The dashboard consumes their outputs and changes none of them.
 - Geography is a required dimension of every card.
 - Corridors, meaning relationships between two places, are entities alongside places.
 - The interface has two bound panes, the map and the card stream. There is no separate hub panel.
-- Cards live in the dashboard's own storage. Obsidian is written only on explicit export, as an Encounters draft.
+- Cards live in the dashboard's own storage. The notes vault is written only on explicit export, into a configured draft directory.
 
 ## Geographic Model
 
@@ -213,7 +213,7 @@ A dig on a public company opens or creates a finresearch case instead of a gener
 
 ## Reuse of Existing Tools
 
-Three layers: the CLI owns logic, `automationctl` owns the schedule, the dashboard owns the store and the view. Dashboard ingestion follows the same shape, a new CLI plus tasks in `nix-config/config/automations/tasks/mac/`.
+Three layers: the CLI owns logic, `automationctl` owns the schedule, the dashboard owns the store and the view. Dashboard ingestion follows the same shape: a standalone CLI invoked by scheduled `automationctl` tasks.
 
 | Tool | Role | Gap |
 | --- | --- | --- |
@@ -221,7 +221,6 @@ Three layers: the CLI owns logic, `automationctl` owns the schedule, the dashboa
 | `research-digest` | Topic-level stream and weekly highlights | Authors are names only |
 | `social-digest` | Opinion evidence and cards | Current config is too narrow |
 | `finresearch` | Company deep dives, linked by `case_id` | None |
-| `academic-network` | Coauthor graph view on entity pages | PubMed only, config in `main.py` |
 | `agent-news-alert` | RSS source list only | Not worth integrating further |
 
 Digest runs are imported by a scan in the dashboard's own ingest task, idempotent by run ID. The existing digest tasks stay untouched and their success does not depend on the dashboard.
@@ -237,15 +236,15 @@ Findings from the run directories:
 
 The dashboard and the vault are separate systems. The dashboard has no vault adapter, no knowledge of note formats, and no scheduled import of notes. The only bridge is a local agent session.
 
-- A session started from the dashboard is an ordinary agent session on this machine. It finds notes through the installed skills (`obsidian-notes`, `manage-phd-outreach`, `research-phd-pis`, `investment-research`), the same way any other session does.
-- The broker starts it in the dashboard workspace with the vault added as a second, read-only directory, so the vault's project skills load as well as the global ones.
+- A session started from the dashboard is an ordinary local agent session. It discovers notes through whatever workspace or user skills are installed on the host, the same way any other session does.
+- When a vault path is attached, the broker starts the session with read-only access to the vault directory, so project skills defined in the vault load alongside host skills.
 - What the session finds comes back as ordinary dig cards. A card built from a note holds the excerpt as evidence, with the note path as `source_ref`, and is marked `visibility: private`.
 - A private card is a snapshot. It goes stale like any other card and is refreshed by running the session again. Nothing in the dashboard updates when a note changes.
 - Personal context on the map, such as watched PIs or application deadlines, is a saved dig question that can be rerun, not a standing layer.
 - A session that has read vault notes keeps personal details out of its web search queries.
-- Writes to the vault happen only on an explicit export of a card, as a draft in an Encounters folder.
+- Writes to the vault happen only on an explicit export of a card into the configured draft directory.
 
-The vault automations (`weekly-lab-watch`, `daily-opportunity-watch`, `weekly-portfolio-review`, and the others) are not card producers. Their notes are reachable through a session like any other note. `Lab Watchlist.md` and the per-person `Lab Watch - <Person>.md` records are the most useful targets, because they are already organized by person with dated, sourced entries.
+Scheduled note-writing automations inside a vault are not card producers; their Markdown notes are reachable through a dig session like any other note when `--vault` is attached.
 
 Digest run directories are different: they are machine artifacts with stable schemas outside the vault, so the scan import above still applies to them.
 

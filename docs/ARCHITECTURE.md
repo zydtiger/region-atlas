@@ -122,19 +122,21 @@ hash with `history.replaceState`.
 
 ## Dig sessions
 
-`dig.run` invokes `agent-run --permissions read-only --output events` in a subprocess:
+`dig.run` invokes an external runner CLI (`agent-run` by default, or `$REGION_ATLAS_AGENT_CMD`)
+with `--permissions read-only --output events` in a subprocess:
 
 - `agent` selects either a fallback profile (`profile:deep`, the default, or `profile:light`) or
-  an explicit `<runner>/<model>` (with optional `--effort`) discovered via `agent-run --list` and
-  exposed to the page on `/api/meta` (`agents.options`). Both the map dig popup and each stored
+  an explicit `<runner>/<model>` (with optional `--effort`) discovered via `<runner-cmd> --list`
+  and exposed to the page on `/api/meta` (`agents.options`). Both the map dig popup and each stored
   dig card provide a model `<select>` element so the user can either keep automatic quota/auth
   fallback or pin a specific model for a new dig or card refresh.
-- Before launching `agent-run`, `dig.py` builds a read-only JSON snapshot of the footprint's
+- Before launching the runner, `dig.py` builds a read-only JSON snapshot of the footprint's
   store metrics, entity/topic profiles, and recent events and includes it in the prompt, so
   runners need no shell or write permissions. When `--vault` is attached, `cwd` is the vault
-  (under `agent-run`'s `read-only` permission set) and `agent-skill-inventory --project <vault>`
-  is appended; without `--vault`, `cwd` is the session directory and personal notes are
-  unavailable.
+  (under the runner's `read-only` permission set) and, if available on `PATH`, the project skill
+  inventory helper (`agent-skill-inventory --project <vault>`, or
+  `$REGION_ATLAS_SKILL_INVENTORY_CMD`) is appended; without `--vault`, `cwd` is the session
+  directory and personal notes are unavailable.
 - The runner returns one structured card JSON block in its final reply. `dig.py` extracts it,
   fetches each evidence source (`evidence/sha256/` snapshot, `work:arxiv:` abstract page, or
   vault file), verifies each quotation with `evidence.locate`, marks the card `private` if any

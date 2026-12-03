@@ -361,7 +361,7 @@ def card_export(
     ctx: typer.Context,
     card_id: Annotated[str, typer.Argument(help="Dig card ID to export.")],
     export_dir: Annotated[
-        Path, typer.Option("--dir", help="Target Encounters directory (never overwrites).")
+        Path, typer.Option("--dir", help="Target draft export directory (never overwrites).")
     ],
 ) -> None:
     """Export a dig card as a draft Markdown note."""

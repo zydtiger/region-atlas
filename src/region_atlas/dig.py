@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import html.parser
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ from region_atlas.store import insert_rows, store_path
 
 Emit = Callable[[str, dict[str, Any]], None]
 MAX_QUERY_ROWS = 200
-AGENT_CMD = "agent-run"
+AGENT_CMD = os.environ.get("REGION_ATLAS_AGENT_CMD", "agent-run")
 DEFAULT_AGENT = "profile:deep"
 AGENT_SPEC_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -587,7 +588,7 @@ Rules:
     + CARD_SCHEMA_NOTE
 )
 
-INVENTORY_CMD = "agent-skill-inventory"
+INVENTORY_CMD = os.environ.get("REGION_ATLAS_SKILL_INVENTORY_CMD", "agent-skill-inventory")
 
 
 def vault_skills(vault: Path) -> tuple[str, str | None]:
