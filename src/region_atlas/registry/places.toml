@@ -1,5 +1,6 @@
 # Seed places. Hubs carry the rules ingest jobs use to attribute institutions to them:
 #   match.country + match.radius_km  -> OpenAlex institution geo (country code and lat/lon)
+#   match.countries overrides the single country; match.min_lat and match.max_lat are inclusive.
 #   match.zip3                       -> US grant and filing addresses (first three ZIP digits)
 #   match.cities + match.sec_codes   -> SEC filing addresses (city name; EDGAR state/country code)
 # Relations: admin_parent, member_of, treated_as (with a regime). Dates are inclusive.
@@ -171,7 +172,7 @@ lat = 22.32
 lon = 114.17
 aliases = [{ authority = "geonames", native_id = "1819729" }]
 relations = [{ parent = "place:iso:CN-HK", relation = "admin_parent" }]
-match = { country = "HK", radius_km = 40, sec_codes = ["K3"], cities = ["hong kong", "kowloon", "central", "wan chai", "sha tin", "tsim sha tsui", "quarry bay"] }
+match = { country = "HK", countries = ["HK", "CN"], max_lat = 22.50, radius_km = 40, sec_codes = ["K3"], cities = ["hong kong", "kowloon", "central", "wan chai", "sha tin", "shatin", "tuen mun", "pok fu lam", "tsim sha tsui", "quarry bay", "chai wan", "kwun tong"] }
 
 [places."place:hub:shenzhen"]
 name = "Shenzhen"
@@ -183,7 +184,19 @@ relations = [
   { parent = "place:iso:CN-GD", relation = "admin_parent" },
   { parent = "place:bloc:gba", relation = "member_of", valid_from = "2019-02-18" },
 ]
-match = { country = "CN", radius_km = 45, sec_codes = ["F4"], cities = ["shenzhen"] }
+match = { country = "CN", min_lat = 22.50, radius_km = 45, sec_codes = ["F4"], cities = ["shenzhen"] }
+
+[places."place:hub:guangzhou"]
+name = "Guangzhou"
+level = "hub"
+lat = 23.13
+lon = 113.26
+aliases = [{ authority = "geonames", native_id = "1809858" }]
+relations = [
+  { parent = "place:iso:CN-GD", relation = "admin_parent" },
+  { parent = "place:bloc:gba", relation = "member_of", valid_from = "2019-02-18" },
+]
+match = { country = "CN", radius_km = 45, sec_codes = ["F4"], cities = ["guangzhou", "foshan", "panyu", "huangpu", "nansha"] }
 
 [places."place:hub:beijing"]
 name = "Beijing"

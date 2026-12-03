@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from region_atlas import metrics
-from region_atlas.ingest import digest
+from region_atlas.http import SourceError
+from region_atlas.ingest import digest, openalex
+from region_atlas.ingest.common import Hub, best_hub, load_hubs
 from region_atlas.ingest.openalex import hub_weights
 from region_atlas.store import connect, init_workspace, insert_rows
 
@@ -42,6 +46,129 @@ def test_hub_weights_split_by_author_and_institution() -> None:
     }
     weights = hub_weights(work, inst_hub)
     assert weights == {"place:csa:148": 0.5, "place:csa:488": 0.125}
+
+
+def test_gba_border_attribution(workspace: Path) -> None:
+    with connect(workspace) as con:
+        hubs = load_hubs(con)
+    for lat, lon, city in [
+        (22.270, 114.131, "hong-kong"),
+        (22.543, 114.057, "shenzhen"),
+        (23.096, 113.299, "guangzhou"),
+    ]:
+        hub = best_hub(hubs, "CN", lat, lon)
+        assert hub and hub.place_id == f"place:hub:{city}"
+
+
+def test_best_hub_orders_overlaps_by_distance_then_id() -> None:
+    hubs = [
+        Hub(key, key, lat, 114, "CN", 45) for key, lat in [("a", 22.7), ("c", 22.5), ("b", 22.5)]
+    ]
+    assert best_hub(hubs, "CN", 22.5, 114) == hubs[2]
+    assert best_hub(hubs, "HK", 22.5, 114) is None
+
+
+@pytest.mark.parametrize("include_shenzhen", [False, True])
+def test_refresh_institutions_by_hub(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, include_shenzhen: bool
+) -> None:
+    gz, hk, sz = (f"place:hub:{city}" for city in ("guangzhou", "hong-kong", "shenzhen"))
+    countries = []
+    fail_hk = True
+
+    def fake(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert url.endswith("/institutions")
+        country = params["filter"].split(",")[0]
+        countries.append(country)
+        rows = []
+        if country == "country_code:CN":
+            for name, lat, lon in [("qmh", 22.270, 114.131), ("gz", 23.096, 113.299)]:
+                rows.append(
+                    {
+                        "id": f"I-{name}",
+                        "ror": name,
+                        "display_name": name,
+                        "geo": {"country_code": "CN", "latitude": lat, "longitude": lon},
+                    }
+                )
+        elif fail_hk:
+            raise SourceError("unavailable")
+        return {"results": rows, "meta": {"count": len(rows)}}
+
+    monkeypatch.setattr(openalex, "get_json", fake)
+    with connect(workspace) as con:
+        hubs = load_hubs(con)
+        con.executemany(
+            "INSERT INTO relation (subject, predicate, object, producer) VALUES (?, 'located_in', ?, ?)",
+            [
+                ("org:local:boston", "place:csa:148", openalex.PRODUCER),
+                ("org:ror:qmh", sz, openalex.PRODUCER),
+            ],
+        )
+        receipt = openalex.Receipt()
+        assert openalex.refresh_institutions(con, hubs, receipt, target_ids={gz}) == 1
+        assert openalex.refresh_institutions(con, hubs, receipt, target_ids={gz}) == 0
+        assert countries == ["country_code:CN"]
+        assert openalex.institution_hubs(con)["I-gz"][0] == gz
+
+        targets = {hk, sz} if include_shenzhen else {hk}
+        edges = (
+            "SELECT object FROM relation WHERE subject = 'org:ror:qmh' AND predicate = 'located_in'"
+        )
+        with pytest.raises(SourceError):
+            openalex.refresh_institutions(con, hubs, receipt, force=True, target_ids=targets)
+        assert con.execute(edges).fetchall() == [(sz,)]
+        fail_hk = False
+        openalex.refresh_institutions(con, hubs, receipt, force=True, target_ids=targets)
+        assert countries[-2:] == ["country_code:CN", "country_code:HK"]
+        assert con.execute(edges).fetchall() == [(hk,)]
+
+
+def test_ingest_works_filters_datasets_and_replaces_affiliations(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hk, sz = "place:hub:hong-kong", "place:hub:shenzhen"
+    lat = 22.543
+
+    def fake(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        if url.endswith("/works"):
+            assert "type:!dataset" in params["filter"].split(",")
+            for kind in ("dataset", "article"):
+                rows.append(
+                    {
+                        "id": f"W-{kind}",
+                        "doi": f"10.1234/{kind}",
+                        "type": kind,
+                        "publication_date": "2026-06-01",
+                        "authorships": [{"institutions": [{"id": "I1"}]}, {"institutions": []}],
+                    }
+                )
+        elif "country_code:CN" in params["filter"]:
+            rows.append(
+                {
+                    "id": "I1",
+                    "display_name": "Hospital",
+                    "geo": {"latitude": lat, "longitude": 114.131, "country_code": "CN"},
+                }
+            )
+        return {"results": rows, "meta": {"count": len(rows)}}
+
+    monkeypatch.setattr(openalex, "get_json", fake)
+    day = date(2026, 6, 1)
+    with connect(workspace) as con:
+        places = "SELECT place_id, weight FROM event_place"
+        assert openalex.ingest_works(con, day, day, [sz]).new_events == 1
+        assert con.execute(places).fetchall() == [(sz, 0.5)]
+        assert con.execute("SELECT native_id FROM alias WHERE native_id LIKE 'W-%'").fetchall() == [
+            ("W-article",)
+        ]
+        assert con.execute(
+            "SELECT entity_id FROM entity WHERE entity_type = 'work'"
+        ).fetchall() == [("work:doi:10.1234/article",)]
+        lat = 22.270
+        assert openalex.ingest_works(con, day, day, [hk], force_institutions=True).new_events == 0
+        assert con.execute(places).fetchall() == [(hk, 0.5)]
 
 
 def _run(root: Path, name: str, gaps: dict[str, str]) -> None:
@@ -253,9 +380,6 @@ def test_moves_between_observed_years() -> None:
 
 
 def test_pages_uses_cursor_with_key_and_page_without(monkeypatch: pytest.MonkeyPatch) -> None:
-    from region_atlas.http import SourceError
-    from region_atlas.ingest import openalex
-
     seen: list[dict[str, object]] = []
 
     def fake(url: str, params: dict[str, object]) -> dict[str, object]:

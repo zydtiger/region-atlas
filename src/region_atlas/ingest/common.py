@@ -54,12 +54,35 @@ class Hub:
     zip3: set[str] = field(default_factory=set)
     cities: set[str] = field(default_factory=set)
     sec_codes: set[str] = field(default_factory=set)
+    countries: set[str] = field(default_factory=set)
+    min_lat: float | None = None
+    max_lat: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.countries and self.country:
+            self.countries = {self.country}
 
     def contains(self, country: str | None, lat: float | None, lon: float | None) -> bool:
-        if self.country is None or country != self.country or lat is None or lon is None:
+        if country is None or country not in self.countries or lat is None or lon is None:
             return False
         assert self.radius_km is not None
-        return haversine_km(self.lat, self.lon, lat, lon) <= self.radius_km
+        return (
+            (self.min_lat is None or lat >= self.min_lat)
+            and (self.max_lat is None or lat <= self.max_lat)
+            and haversine_km(self.lat, self.lon, lat, lon) <= self.radius_km
+        )
+
+
+def best_hub(
+    hubs: list[Hub], country: str | None, lat: float | None, lon: float | None
+) -> Hub | None:
+    if lat is None or lon is None:
+        return None
+    return min(
+        (h for h in hubs if h.contains(country, lat, lon)),
+        key=lambda h: (haversine_km(h.lat, h.lon, lat, lon), h.place_id),
+        default=None,
+    )
 
 
 def load_hubs(con: duckdb.DuckDBPyConnection) -> list[Hub]:
@@ -79,6 +102,11 @@ def load_hubs(con: duckdb.DuckDBPyConnection) -> list[Hub]:
                 set(match.get("zip3", [])),
                 set(match.get("cities", [])),
                 set(match.get("sec_codes", [])),
+                countries=set(
+                    match.get("countries") or ([match["country"]] if match.get("country") else [])
+                ),
+                min_lat=match.get("min_lat"),
+                max_lat=match.get("max_lat"),
             )
         )
     return hubs

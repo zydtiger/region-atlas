@@ -54,7 +54,7 @@ def test_init_is_idempotent(workspace: Path) -> None:
     assert again["event_type"] == 8
     with connect(workspace) as con:
         hubs = con.execute("SELECT count(*) FROM entity WHERE kind = 'hub'").fetchone()
-        assert hubs == (12,)
+        assert hubs == (13,)
         assert lookup_alias(con, "iso", "HK") == "place:iso:CN-HK"
         _add_event(con, "e:dublin-2026", date(2026, 6, 1), {"place:hub:dublin": 1.0})
         _add_event(con, "e:houston-2026", date(2026, 6, 1), {"place:csa:288": 1.0})
@@ -127,6 +127,13 @@ def test_rollup_respects_validity_dates(workspace: Path) -> None:
         # treated_as edges are used only under their regime, from their start date.
         assert "place:iso:CN" in _scopes(con, "e:hk-2021", "us-export-controls")
         assert "place:iso:CN" not in _scopes(con, "e:hk-1990", "us-export-controls")
+
+        for year in (2018, 2026):
+            event = f"e:guangzhou-{year}"
+            _add_event(con, event, date(year, 6, 1), {"place:hub:guangzhou": 1.0})
+            scopes = _scopes(con, event)
+            assert {"place:iso:CN-GD", "place:iso:CN"} <= scopes.keys()
+            assert ("place:bloc:gba" in scopes) == (year == 2026)
 
 
 def test_rollup_adds_fractional_weights_once(workspace: Path) -> None:

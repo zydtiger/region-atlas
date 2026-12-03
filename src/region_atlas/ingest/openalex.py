@@ -19,6 +19,7 @@ from region_atlas.ids import event_id, work_id
 from region_atlas.ingest.common import (
     Classifier,
     Hub,
+    best_hub,
     clear_gaps,
     load_hubs,
     record_gap,
@@ -91,16 +92,29 @@ def person_id_for(author: dict[str, Any]) -> str:
 
 
 def refresh_institutions(
-    con: duckdb.DuckDBPyConnection, hubs: list[Hub], receipt: Receipt, *, force: bool = False
+    con: duckdb.DuckDBPyConnection,
+    hubs: list[Hub],
+    receipt: Receipt,
+    *,
+    force: bool = False,
+    target_ids: set[str] | None = None,
 ) -> int:
     """Attribute large OpenAlex institutions to hubs by country and distance."""
-    cached = con.execute(
-        "SELECT count(*) FROM relation WHERE predicate = 'located_in' AND producer = ?", [PRODUCER]
-    ).fetchone()
-    if cached and cached[0] and not force:
+    populated = {
+        row[0]
+        for row in con.execute(
+            "SELECT DISTINCT object FROM relation WHERE predicate = 'located_in' AND producer = ?",
+            [PRODUCER],
+        ).fetchall()
+    }
+    all_geo_hubs = [h for h in hubs if h.countries]
+    scoped = [h for h in all_geo_hubs if target_ids is None or h.place_id in target_ids]
+    targets = scoped if force else [h for h in scoped if h.place_id not in populated]
+    if not targets:
         return 0
-    added = 0
-    for country in sorted({h.country for h in hubs if h.country}):
+    target_places = {h.place_id for h in targets}
+    matched = []
+    for country in sorted({c for h in targets for c in h.countries}):
         rows = _pages(
             "institutions",
             {
@@ -112,18 +126,32 @@ def refresh_institutions(
         for inst in rows:
             geo = inst.get("geo") or {}
             lat, lon = geo.get("latitude"), geo.get("longitude")
-            hub = next((h for h in hubs if h.contains(geo.get("country_code"), lat, lon)), None)
-            if hub is None:
-                continue
-            org = org_id_for(inst)
+            hub = best_hub(all_geo_hubs, geo.get("country_code"), lat, lon)
+            if hub is not None and (force or hub.place_id in target_places):
+                matched.append((org_id_for(inst), inst, hub.place_id))
+
+    con.begin()
+    try:
+        if force:
+            predicate = "predicate = 'located_in' AND producer = ?"
+            con.execute(
+                f"DELETE FROM relation WHERE {predicate} AND object IN (SELECT unnest(?))",
+                [PRODUCER, sorted(target_places)],
+            )
+            con.execute(
+                f"DELETE FROM relation WHERE {predicate} AND subject IN (SELECT unnest(?))",
+                [PRODUCER, sorted({org for org, _, _ in matched})],
+            )
+        for org, inst, place_id in matched:
+            geo = inst["geo"]
             upsert_entity(
                 con,
                 org,
                 "org",
                 inst["display_name"],
                 kind=inst.get("type"),
-                lat=lat,
-                lon=lon,
+                lat=geo["latitude"],
+                lon=geo["longitude"],
                 attrs={"works_count": inst.get("works_count"), "city": geo.get("city")},
             )
             con.execute(
@@ -133,10 +161,13 @@ def refresh_institutions(
             con.execute(
                 "INSERT OR IGNORE INTO relation (subject, predicate, object, attrs, producer)"
                 " VALUES (?, 'located_in', ?, ?, ?)",
-                [org, hub.place_id, '{"site_kind": "hq"}', PRODUCER],
+                [org, place_id, '{"site_kind": "hq"}', PRODUCER],
             )
-            added += 1
-    return added
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return len(matched)
 
 
 def institution_hubs(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[str, int]]:
@@ -187,10 +218,16 @@ def _work_key(work: dict[str, Any]) -> str | None:
 
 
 def ingest_works(
-    con: duckdb.DuckDBPyConnection, start: date, end: date, *, hub_ids: list[str] | None = None
+    con: duckdb.DuckDBPyConnection,
+    start: date,
+    end: date,
+    hub_ids: list[str] | None = None,
+    *,
+    force_institutions: bool = False,
 ) -> Receipt:
     receipt = Receipt()
-    hubs = [h for h in load_hubs(con) if h.country and (not hub_ids or h.place_id in hub_ids)]
+    all_hubs = [h for h in load_hubs(con) if h.countries]
+    hubs = [h for h in all_hubs if not hub_ids or h.place_id in hub_ids]
     classifier = Classifier.load(con)
     subfields = "|".join(sorted(classifier.maps["openalex_subfield"]))
     # Hub gaps carry the hub in their producer, so a run limited to some hubs clears only theirs.
@@ -198,7 +235,13 @@ def ingest_works(
     for hub in hubs:
         clear_gaps(con, SOURCE, start, end, f"{PRODUCER}#{hub.place_id}")
     try:
-        refresh_institutions(con, load_hubs(con), receipt)
+        refresh_institutions(
+            con,
+            all_hubs,
+            receipt,
+            force=force_institutions,
+            target_ids=set(hub_ids) if hub_ids else None,
+        )
     except SourceError as exc:
         record_gap(con, SOURCE, start, end, f"institutions: {exc}", PRODUCER)
         receipt.gaps.append(str(exc))
@@ -232,6 +275,7 @@ def ingest_works(
                             f"from_publication_date:{start}",
                             f"to_publication_date:{end}",
                             f"primary_topic.subfield.id:{subfields}",
+                            "type:!dataset",
                         ]
                     ),
                     "select": WORK_FIELDS,
@@ -266,6 +310,8 @@ def _store_works(
             entities.append({"entity_id": eid, "entity_type": etype, "name": name, "kind": kind})
 
     for work in works:
+        if work.get("type") == "dataset":
+            continue
         wid = _work_key(work)
         if wid is None:
             receipt.skipped_no_id += 1
@@ -334,10 +380,22 @@ def _store_works(
         for extra in classifier.keywords(title) - assigned:
             topics.append({"event_id": eid, "topic_id": extra, "weight": 1.0, "method": "keyword"})
 
-    new = insert_rows(con, "event", events)
-    insert_rows(con, "entity", entities)
-    insert_rows(con, "alias", aliases)
-    insert_rows(con, "event_entity", edges)
-    insert_rows(con, "event_place", places)
-    insert_rows(con, "event_topic", topics)
+    processed_eids = [event["event_id"] for event in events]
+    con.begin()
+    try:
+        new = insert_rows(con, "event", events)
+        insert_rows(con, "entity", entities)
+        insert_rows(con, "alias", aliases)
+        insert_rows(con, "event_entity", edges)
+        con.execute(
+            "DELETE FROM event_place WHERE role = 'subject' AND basis = 'affiliation'"
+            " AND event_id IN (SELECT unnest(?))",
+            [processed_eids],
+        )
+        insert_rows(con, "event_place", places)
+        insert_rows(con, "event_topic", topics)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
     return new

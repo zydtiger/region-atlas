@@ -102,11 +102,22 @@ def ingest_openalex(
     since: Since,
     until: Until,
     hub: Annotated[list[str] | None, typer.Option("--hub", help="Limit to a hub place ID.")] = None,
+    refresh_institutions: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-institutions", help="Re-fetch OpenAlex institution-to-hub mappings."
+        ),
+    ] = False,
 ) -> None:
     """Works published by institutions in the seed hubs."""
     start, end = _window(since, until)
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, openalex.ingest_works(con, start, end, hub_ids=hub))
+        _receipt(
+            ctx,
+            openalex.ingest_works(
+                con, start, end, hub_ids=hub, force_institutions=refresh_institutions
+            ),
+        )
 
 
 @ingest_app.command("nih")
@@ -229,6 +240,12 @@ def metrics_query(
 @app.command()
 def refresh(
     ctx: typer.Context,
+    refresh_institutions: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-institutions", help="Re-fetch OpenAlex institution-to-hub mappings."
+        ),
+    ] = False,
     days: Annotated[int, typer.Option("--days", help="Trailing window for dated sources.")] = 21,
     digest_runs: Annotated[
         Path | None, typer.Option("--digest-runs", help="research-digest runs directory to scan.")
@@ -244,7 +261,12 @@ def refresh(
     end = date.today()
     start = end - timedelta(days=days)
     jobs: list[tuple[str, Any]] = [
-        ("openalex", lambda con: openalex.ingest_works(con, start, end)),
+        (
+            "openalex",
+            lambda con: openalex.ingest_works(
+                con, start, end, force_institutions=refresh_institutions
+            ),
+        ),
         ("nih", lambda con: grants.ingest_nih(con, start, end)),
         ("nsf", lambda con: grants.ingest_nsf(con, start, end)),
         ("form-d", lambda con: formd.ingest_form_d(con, start, end)),
