@@ -179,7 +179,12 @@ def get_meta(handler: Handler, query: dict[str, list[str]]) -> None:
             for p in api.places(con)
         ]
         handler.send_json(
-            {**api.meta(con), "places": places, "vault": handler.app.vault is not None}
+            {
+                **api.meta(con),
+                "places": places,
+                "vault": handler.app.vault is not None,
+                "agents": dig.agent_catalog(),
+            }
         )
 
 
@@ -278,6 +283,11 @@ def post_lookup(handler: Handler, body: dict[str, Any]) -> None:
 def post_dig(handler: Handler, body: dict[str, Any]) -> None:
     """Stream a dig session as server-sent events: step, text, summary, card, error."""
     trigger = dig.Trigger.from_json(body["trigger"])
+    agent = str(body.get("agent") or dig.DEFAULT_AGENT)
+    effort = body.get("effort")
+    if effort is not None and not isinstance(effort, str):
+        raise ValueError("effort must be a string")
+    dig.build_agent_command(agent, effort)  # validate before opening the SSE stream
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     handler.send_header("Cache-Control", "no-store")
@@ -292,7 +302,15 @@ def post_dig(handler: Handler, body: dict[str, Any]) -> None:
             pass  # the browser left; the session still finishes and stores its card
 
     try:
-        dig.run(handler.app, trigger, emit, refresh=body.get("refresh"), resume=body.get("resume"))
+        dig.run(
+            handler.app,
+            trigger,
+            emit,
+            refresh=body.get("refresh"),
+            resume=body.get("resume"),
+            agent=agent,
+            effort=effort,
+        )
     except Exception as exc:  # the stream must end with an event the page can show
         emit("error", {"message": f"{type(exc).__name__}: {exc}"})
     handler.close_connection = True

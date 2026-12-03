@@ -192,3 +192,110 @@ def test_vault_skill_inventory_reaches_the_prompt(
 
     prompt, notes = dig.system_prompt(None)
     assert "No notes vault is attached" in prompt and notes
+
+
+def test_build_agent_command_supports_profiles_and_explicit_models() -> None:
+    assert dig.build_agent_command("profile:deep") == [
+        "agent-run",
+        "--profile",
+        "deep",
+        "--permissions",
+        "read-only",
+        "--output",
+        "events",
+    ]
+    assert dig.build_agent_command("codex/gpt-6.2-sol", "medium") == [
+        "agent-run",
+        "--model",
+        "codex/gpt-6.2-sol",
+        "--permissions",
+        "read-only",
+        "--output",
+        "events",
+        "--effort",
+        "medium",
+    ]
+    for bad in ["profile:", "codex", "codex/", "/m", "--bad"]:
+        with pytest.raises(ValueError):
+            dig.build_agent_command(bad)
+
+
+def test_dig_run_streams_fallback_verifies_quotes_and_marks_vault_touch_private(
+    broker: dig.Broker,
+) -> None:
+    import json
+    import sys
+
+    assert broker.vault is not None
+    note = str(broker.vault / "Lab Watch - X.md")
+    card_json = {
+        "title": "Shenzhen imaging update",
+        "summary": "Group moved to Shenzhen Bay.",
+        "body": "The imaging group moved to Shenzhen Bay.",
+        "places": [{"place_id": "place:hub:shenzhen"}],
+        "evidence": [{"source": note, "quote": "moved its imaging group to Shenzhen Bay"}],
+    }
+    stub_events = [
+        json.dumps(
+            {
+                "type": "item.started",
+                "item": {"id": "ws1", "type": "web_search", "query": "Shenzhen Bay imaging"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "ws1",
+                    "type": "web_search",
+                    "query": "Shenzhen Bay imaging",
+                    "status": "completed",
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "m1",
+                    "type": "agent_message",
+                    "text": f"Checked sources.\n```json\n{json.dumps(card_json)}\n```",
+                },
+            }
+        ),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}}),
+    ]
+    stub_code = (
+        "import sys\n"
+        "prompt = sys.stdin.read()\n"
+        "assert 'Store snapshot' in prompt\n"
+        "print('agent-run: starting claude/claude-opus-5-5', file=sys.stderr, flush=True)\n"
+        "print('agent-run: claude/claude-opus-5-5 hit quota or auth failure', file=sys.stderr, flush=True)\n"
+        "print('agent-run: starting codex/gpt-6.2-sol', file=sys.stderr, flush=True)\n"
+        f"for line in {stub_events!r}:\n"
+        "    print(line, flush=True)\n"
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+    dig.run(
+        broker,
+        _trigger("Who moved to Shenzhen Bay?"),
+        lambda ev, data: events.append((ev, data)),
+        agent="profile:deep",
+        runner_cmd=[sys.executable, "-c", stub_code],
+    )
+    cards = [d for ev, d in events if ev == "card"]
+    assert len(cards) == 1
+    saved = cards[0]
+    assert saved["producer"] == "dig:codex/gpt-6.2-sol"
+    assert saved["visibility"] == "private"
+    assert saved["attrs"]["agent"] == {  # type: ignore[index]
+        "requested": "profile:deep",
+        "resolved": "codex/gpt-6.2-sol",
+    }
+    assert saved["evidence"][0]["verified"] is True  # type: ignore[index]
+    rebuilt = dig.card_timeline(broker, str(saved["card_id"]))
+    labels = [s["label"] for s in rebuilt["steps"]]
+    assert any("hit quota or auth failure; falling back" in lbl for lbl in labels)
+    assert any("Running codex/gpt-6.2-sol" in lbl for lbl in labels)
+    assert any("Searched the web for" in lbl for lbl in labels)
+    assert any("1 of 1 quotations verified" in lbl for lbl in labels)

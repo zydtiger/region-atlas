@@ -11,6 +11,8 @@ const state = {
   focus: null, // { ids, label, corridor? }: the clicked place or corridor the stream is narrowed to
   profile: null, // { key, data } for a focused place
   drill: {}, // events behind a number, by key: { scope, period, data, loading }
+  agent: "profile:deep",
+  agentOptions: [{ value: "profile:deep", label: "Auto · deep (fallback chain)", short: "Auto · deep", group: "Profiles" }],
   offline: false,
 };
 const FOCUS_COLOR = "#0b57d0";
@@ -110,11 +112,33 @@ map.on("load", () => {
   boot(saved);
 });
 
+function agentOptionsHtml(selected, compact = false) {
+  const opts = state.agentOptions || [];
+  const sel = opts.some((o) => o.value === selected) ? selected : state.agent;
+  const groups = { Profiles: [], Models: [] };
+  for (const o of opts) (groups[o.group] || groups.Models).push(o);
+  const render = (list) => list.map((o) =>
+    `<option value="${esc(o.value)}"${o.value === sel ? " selected" : ""}>${esc(compact ? (o.short || o.label) : o.label)}</option>`
+  ).join("");
+  let out = "";
+  if (groups.Profiles.length) out += `<optgroup label="Auto fallback">${render(groups.Profiles)}</optgroup>`;
+  if (groups.Models.length) out += `<optgroup label="Pin model">${render(groups.Models)}</optgroup>`;
+  return out || `<option value="${esc(sel)}" selected>${esc(sel)}</option>`;
+}
+
 async function boot(saved) {
   const meta = await (await fetch("/api/meta")).json();
   state.places = meta.places;
   state.windows = meta.layer_windows;
   state.vault = meta.vault;
+  if (meta.agents?.options?.length) {
+    state.agentOptions = meta.agents.options;
+    state.agent = meta.agents.default || "profile:deep";
+  }
+  if ($("agent")) {
+    $("agent").innerHTML = agentOptionsHtml(state.agent, true);
+    $("agent").onchange = () => { state.agent = $("agent").value; };
+  }
   $("vault").textContent = meta.vault ? "notes vault attached" : "no notes vault";
   $("vault").className = "vault " + (meta.vault ? "on" : "off");
   $("vault").title = meta.vault ? "Dig sessions can read your notes (read-only)." : "serve was started without --vault: dig sessions cannot read your notes.";
@@ -403,8 +427,9 @@ function cardHtml(c) {
   const why = attrs.reason || attrs.why_it_matters || attrs.summary || "";
   const failed = c.status === "failed" ? `<div class="step-error">${esc(c.error || "The session failed.")}</div>` : "";
   const body = c.body ? `<div class="body md">${renderMarkdown(c.body)}</div>` : why ? `<div class="body md">${renderMarkdown(why)}</div>` : "";
+  const cardAgent = attrs.agent?.requested || state.agent;
   const actions = c.kind === "dig" && c.status !== "streaming"
-    ? `<div class="actions"><button class="action" data-act="refresh">Refresh</button>${c.session_id ? '<button class="action" data-act="resume">Resume session</button>' : ""}${c.body_path ? '<button class="action" data-act="export">Export draft</button>' : ""}</div>`
+    ? `<div class="actions"><select class="action agent-pick" aria-label="Model for refresh" title="Choose fallback profile or specific model for Refresh">${agentOptionsHtml(cardAgent, true)}</select><button class="action" data-act="refresh">Refresh</button>${c.body_path ? '<button class="action" data-act="export">Export draft</button>' : ""}</div>`
     : viewLink ? `<div class="actions"><a class="action" href="${esc(c.pointer)}" target="_blank" rel="noopener noreferrer">Open interactive view</a></div>` : "";
   return `<div class="kind">${esc(c.kind)} · ${esc(c.producer || "")} ${badges}</div>
     <h3>${esc(c.question || c.title)}</h3>
@@ -803,8 +828,9 @@ function renderStream() {
     }
     el.onclick = (e) => {
       const act = e.target.dataset?.act;
-      if (act === "refresh") dig(c.trigger || triggerFromCard(c), { refresh: c.card_id });
-      else if (act === "resume") dig(c.trigger || triggerFromCard(c), { resume: c.card_id });
+      const picked = el.querySelector(".agent-pick")?.value || state.agent;
+      if (act === "refresh") dig(c.trigger || triggerFromCard(c), { refresh: c.card_id, agent: picked });
+      else if (act === "resume") dig(c.trigger || triggerFromCard(c), { resume: c.card_id, agent: picked });
       else if (act === "export") exportCard(c);
     };
     $("stream").appendChild(el);
@@ -836,12 +862,14 @@ function digForm(title, meta, trigger) {
   const novault = state.vault ? "" : `<div class="meta warn">No notes vault attached: answers use the store and public sources only.</div>`;
   const html = `<div class="popup"><h4>${esc(title)}</h4><div class="meta">${esc(meta)}</div>${novault}
     <textarea id="${id}" rows="3" placeholder="Question (optional): what is happening here on the ${esc(state.layer)} layer?"></textarea>
+    <label class="field">Model <select id="${id}-agent">${agentOptionsHtml(state.agent, true)}</select></label>
     <div class="actions"><button class="action" id="${id}-go">Dig</button></div></div>`;
   return { html, bind: (popup) => {
     document.getElementById(`${id}-go`).onclick = () => {
       trigger.question = document.getElementById(id).value.trim();
+      const agent = document.getElementById(`${id}-agent`)?.value || state.agent;
       popup.remove();
-      dig(trigger);
+      dig(trigger, { agent });
     };
   } };
 }

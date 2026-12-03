@@ -14,8 +14,8 @@ sources ──ingest/*.py──▶ store.duckdb (entity, event, edges, relation,
                                                      │
                                          dig.py ◀────┘  POST /api/dig (server-sent events)
                                            │
-                     Claude Agent SDK session (cwd = workspace, vault read-only)
-                     tools: mcp__atlas__query_store, mcp__atlas__emit_card
+                     agent-run (--profile deep|light or --model runner/model,
+                                --permissions read-only, --output events)
 ```
 
 ## Store
@@ -122,41 +122,38 @@ hash with `history.replaceState`.
 
 ## Dig sessions
 
-`dig.run` starts a `ClaudeSDKClient` in the handler thread with:
+`dig.run` invokes `agent-run --permissions read-only --output events` in a subprocess:
 
-- `cwd` the `$XDG_DATA_HOME/region-atlas` data directory and `add_dirs` the vault; the `Write`,
-  `Edit`, and `NotebookEdit` tools removed; `Edit(//<vault>/**)`, `Edit(//<data_dir>/**)`, and
-  `Read(//$XDG_CONFIG_HOME/region-atlas/env)` deny rules (`serve`, `sql`, `card`, and `view`
-  never load `env`, so sessions do not inherit the ingest credentials); Bash only inside the
-  OS sandbox with unsandboxed commands disallowed, so the deny rules hold for shell writes;
-  `permission_mode="dontAsk"`.
-- A system prompt appended to the Claude Code preset. The session's SessionStart hook
-  inventories skills only for its `cwd`, so with a vault the broker runs
-  `agent-skill-inventory --project <vault>` and appends its output; if the command is missing or
-  fails, the session starts anyway and the progress stream says the vault's skills were not
-  loaded. Without a vault the prompt says no notes are available, the stream says so, and the
-  map header shows whether a vault is attached (`/api/meta` `vault`).
-- `query_store`: a single `SELECT`/`WITH` statement, keyword-filtered, run with external access
-  disabled inside a rolled-back transaction, at most 200 rows.
-- `emit_card`: validates places against the store, fetches each evidence source (URL snapshot
-  to `evidence/sha256/`, `work:arxiv:` abstract page, a vault file, or a captured snapshot;
-  card bodies and transcripts are the agent's own output and never count as sources),
-  checks each quotation with `evidence.locate`, stores the card, and writes `cards/<id>.md`.
-  Vault evidence makes the card private, and a refresh or resume of a private card stays
-  private. `proposed_events` are stored as `inferred`.
+- `agent` selects either a fallback profile (`profile:deep`, the default, or `profile:light`) or
+  an explicit `<runner>/<model>` (with optional `--effort`) discovered via `agent-run --list` and
+  exposed to the page on `/api/meta` (`agents.options`). Both the map dig popup and each stored
+  dig card provide a model `<select>` element so the user can either keep automatic quota/auth
+  fallback or pin a specific model for a new dig or card refresh.
+- Before launching `agent-run`, `dig.py` builds a read-only JSON snapshot of the footprint's
+  store metrics, entity/topic profiles, and recent events and includes it in the prompt, so
+  runners need no shell or write permissions. When `--vault` is attached, `cwd` is the vault
+  (under `agent-run`'s `read-only` permission set) and `agent-skill-inventory --project <vault>`
+  is appended; without `--vault`, `cwd` is the session directory and personal notes are
+  unavailable.
+- The runner returns one structured card JSON block in its final reply. `dig.py` extracts it,
+  fetches each evidence source (`evidence/sha256/` snapshot, `work:arxiv:` abstract page, or
+  vault file), verifies each quotation with `evidence.locate`, marks the card `private` if any
+  step or evidence touched the vault, and writes `cards/<id>.md`. `proposed_events` are stored as
+  `inferred`.
 
 The server answers only requests whose `Host` is 127.0.0.1, localhost, or [::1] on its port,
 which defeats DNS rebinding, and POSTs must come from the same origin.
 
 `question_key` hashes the sorted footprint, layer, topic, and normalized question. A click first
 calls `/api/dig/lookup`, which returns cards with that key or asked about the same places, layer,
-and an overlapping window (the trigger is stored on the card). Refresh starts a new session whose card supersedes the old one; resume
-reopens the agent session by its ID. Staleness counts non-inferred events of the card's layer
-observed on its places since `as_of`. Export writes a draft into `--export-dir` and refuses to
-overwrite (the file is opened in exclusive-create mode).
+and an overlapping window (the trigger is stored on the card). Refresh starts a new session
+(using the model or profile chosen on the card's selector) whose card supersedes the old one.
+Staleness counts non-inferred events of the card's layer observed on its places since `as_of`.
+Export writes a draft into `--export-dir` and refuses to overwrite (exclusive-create mode).
 
-Each session writes `sessions/<id>/context.json` and `transcript.jsonl` (one SDK message per
-line with a `ts`); the context records the agent's own transcript path.
+Each session writes `sessions/<id>/context.json` and `transcript.jsonl` (one runner event or
+broker note per line with a `ts`); `steps.Timeline` parses `claude`, `codex`, `pi`, and
+`antigravity` event streams as well as legacy SDK transcripts.
 
 ### Progress timeline
 

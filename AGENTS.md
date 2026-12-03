@@ -25,8 +25,8 @@
 - `src/region_atlas/metrics.py`: full rebuild of the metric table from events.
 - `src/region_atlas/api.py`, `server.py`, `web/`: the read model, the stdlib HTTP server, and the
   MapLibre front end.
-- `src/region_atlas/dig.py`: the Agent SDK broker, the two dashboard tools, evidence checks,
-  and card export.
+- `src/region_atlas/dig.py`: the `agent-run` multi-model session broker, read-only SQL helper,
+  evidence quotation checks, standalone HTML view registration, and card export.
 
 ## Setup and validation
 

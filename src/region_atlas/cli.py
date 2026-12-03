@@ -7,12 +7,12 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import duckdb
 import typer
 
-from region_atlas import dig
+from region_atlas import api, dig
 from region_atlas import metrics as metric_build
 from region_atlas.ingest import digest, formd, grants, markets, openalex, policy, talent
 from region_atlas.store import WorkspaceError, connect, data_dir, init_workspace, load_env
@@ -33,7 +33,7 @@ app.add_typer(view_app, name="view")
 
 Since = Annotated[str, typer.Option("--since", help="First day, YYYY-MM-DD.")]
 Until = Annotated[str, typer.Option("--until", help="Last day, YYYY-MM-DD.")]
-NON_INGEST_COMMANDS = {"serve", "sql", "card", "view"}
+NON_INGEST_COMMANDS = {"serve", "sql", "card", "view", "dig"}
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ def emit(ctx: typer.Context, payload: Any, text: str) -> None:
         typer.echo(text)
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     typer.echo(f"error: {message}", err=True)
     raise typer.Exit(1)
 
@@ -436,6 +436,73 @@ def view_list(ctx: typer.Context) -> None:
         or "no views"
     )
     emit(ctx, views, text)
+
+
+@app.command("dig")
+def dig_cmd(
+    ctx: typer.Context,
+    place: Annotated[list[str], typer.Option("--place", help="Place ID(s) on the footprint.")],
+    layer: Annotated[str, typer.Option("--layer", help="Layer name.")] = "research",
+    question: Annotated[
+        str, typer.Option("--question", "-q", help="Question to investigate.")
+    ] = "",
+    since: Annotated[str | None, typer.Option("--since", help="Window start YYYY-MM-DD.")] = None,
+    until: Annotated[str | None, typer.Option("--until", help="Window end YYYY-MM-DD.")] = None,
+    topic: Annotated[str, typer.Option("--topic", help="Topic ID.")] = "topic:*",
+    agent: Annotated[
+        str,
+        typer.Option("--agent", help="profile:<name> or <runner>/<model> (default: profile:deep)."),
+    ] = dig.DEFAULT_AGENT,
+    effort: Annotated[
+        str | None, typer.Option("--effort", help="Optional effort override for <runner>/<model>.")
+    ] = None,
+    refresh_card: Annotated[
+        str | None, typer.Option("--refresh", help="Earlier card ID to supersede.")
+    ] = None,
+    vault: Annotated[
+        Path | None, typer.Option("--vault", help="Optional read-only vault directory.")
+    ] = None,
+) -> None:
+    """Run one headless dig session through `agent-run` and store the resulting card."""
+    try:
+        with connect(ctx.obj.workspace, read_only=True) as con:
+            defaults = api.layer_windows(con).get(layer, {})
+        start_s = since or defaults.get("start") or str(date.today())
+        end_s = until or defaults.get("end") or start_s
+        trigger = dig.Trigger.from_json(
+            {
+                "places": place,
+                "layer": layer,
+                "start": start_s,
+                "end": end_s,
+                "topic": topic,
+                "question": question,
+            }
+        )
+        if vault is not None and not vault.expanduser().is_dir():
+            fail(f"not a directory: {vault}")
+        dig.build_agent_command(agent, effort)
+        broker = dig.Broker(ctx.obj.workspace, vault=vault.expanduser() if vault else None)
+    except (WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+
+    result_card: dict[str, Any] | None = None
+    session_error: str | None = None
+
+    def on_event(ev: str, data: dict[str, Any]) -> None:
+        nonlocal result_card, session_error
+        if ev == "card":
+            result_card = data
+        elif ev == "error":
+            session_error = str(data.get("message") or "dig failed")
+
+    dig.run(broker, trigger, on_event, refresh=refresh_card, agent=agent, effort=effort)
+    if session_error:
+        fail(session_error)
+    if result_card is None:
+        fail("dig finished without storing a card")
+    text = f"{result_card['card_id']}  [{result_card['producer']}]  {result_card['title']}"
+    emit(ctx, result_card, text)
 
 
 @app.command()

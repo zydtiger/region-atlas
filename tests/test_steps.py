@@ -82,3 +82,61 @@ def test_streamed_narration_and_its_final_block_share_one_step() -> None:
     )
     assert [s.id for s in changed] == [sid]
     assert tl.steps[sid].text == "Looking at Boston."
+
+
+def test_timeline_parses_codex_pi_and_antigravity_runner_events(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = str(vault / "note.md")
+    tl = steps.Timeline(vault)
+    for rec in [
+        {
+            "type": "item.started",
+            "ts": 1.0,
+            "item": {"id": "c1", "type": "web_search", "query": "HKUST"},
+        },
+        {
+            "type": "item.completed",
+            "ts": 2.0,
+            "item": {"id": "c1", "type": "web_search", "query": "HKUST", "status": "completed"},
+        },
+        {
+            "type": "tool_execution_start",
+            "ts": 3.0,
+            "toolCallId": "p1",
+            "toolName": "read",
+            "args": {"path": note},
+        },
+        {
+            "type": "tool_execution_end",
+            "ts": 3.5,
+            "toolCallId": "p1",
+            "result": "private text",
+            "isError": False,
+        },
+        {
+            "event": "step_update",
+            "ts": 4.0,
+            "step_update": {
+                "step_id": "a1",
+                "tool_name": "search_web",
+                "tool_args": {"query": "Hetao"},
+                "status": "DONE",
+                "output": "",
+            },
+        },
+        {
+            "event": "result",
+            "ts": 5.0,
+            "result": {"status": "SUCCESS", "response": "Summary ready."},
+        },
+    ]:
+        tl.feed(rec)
+    out = tl.to_json(show_private=False)
+    by_id = {s["id"]: s for s in out["steps"]}
+    assert by_id["c1"]["label"] == "Searched the web for “HKUST”"
+    assert by_id["p1"]["label"] == "Read note note.md" and by_id["p1"]["private"] is True
+    assert "excerpt" not in by_id["p1"]["detail"]
+    assert by_id["a1"]["label"] == "Searched the web for “Hetao”"
+    assert tl.touched_vault is True
+    assert out["summary"] == {"steps": 3, "failed": 0, "seconds": 4, "error": None}
