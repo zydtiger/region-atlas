@@ -1,6 +1,6 @@
 ---
 name: region-atlas
-description: Use the region-atlas CLI to query regional AI, biotech, capital, talent, policy, and prediction-market data, archive verbatim-verified evidence cards, run multi-model dig investigations, and register standalone interactive HTML views.
+description: Use region-atlas for one-shot regional `brief` dossiers, `card search`, verified evidence cards, multi-model digs, and dual-representation `view` artifacts with standalone HTML and optional Markdown/JSON.
 ---
 
 # Use region-atlas
@@ -12,7 +12,7 @@ Pass the root `--json` flag (`region-atlas --json <command> ...`) whenever struc
 ## Storage and security boundaries
 
 - **Data directory:** `$XDG_DATA_HOME/region-atlas` (defaults to `~/.local/share/region-atlas`). Contains `store.duckdb`, `evidence/sha256/` (immutable source snapshots), `cards/`, `views/`, and `sessions/`. Do not edit or delete files under this directory by hand; use CLI commands so the DuckDB index and on-disk files stay consistent.
-- **Ingest credentials:** `$XDG_CONFIG_HOME/region-atlas/env` (defaults to `~/.config/region-atlas/env`, mode `0600`), holding `OPENALEX_API_KEY` and `SEC_USER_AGENT`. Non-ingest commands (`sql`, `card`, `view`, `dig`, `serve`) never load this file.
+- **Ingest credentials:** `$XDG_CONFIG_HOME/region-atlas/env` (defaults to `~/.config/region-atlas/env`, mode `0600`), holding `OPENALEX_API_KEY` and `SEC_USER_AGENT`. Non-ingest commands (`brief`, `sql`, `card`, `view`, `dig`, `serve`) never load this file.
 - **Immutability & provenance:**
   - `derivation = 'inferred'` events proposed by agents never enter aggregated metrics.
   - Cards and views are never edited in place; updates set `supersedes` to replace the older card ID while keeping history intact.
@@ -31,7 +31,18 @@ region-atlas --json ingest <openalex|nih|nsf|form-d|federal-register|eur-lex|csl
 region-atlas --json metrics build
 ```
 
-### 2. Query metrics and store tables (read-only)
+### 2. Survey a region, then query metrics or store tables (read-only)
+
+Start with `brief` to survey a place or corridor across layers before writing custom SQL.
+
+```bash
+region-atlas --json brief <place_or_corridor> [--topic TOPIC] [--days N] [--public-only]
+```
+
+Use a place ID or a corridor such as `place:hub:hong-kong~place:hub:london`.
+The dossier includes per-layer windows and metrics, place profiles where available, policy
+instruments, markets, and active dig and view cards. `--days` looks back from each layer's
+window end. `--public-only` limits the synthesis cards to public ones.
 
 ```bash
 region-atlas --json metrics query --metric papers --topic topic:ai --scope place:csa:148 --grain week
@@ -44,7 +55,15 @@ region-atlas --json sql "SELECT entity_id, name, kind FROM entity WHERE entity_t
 - `metric(scope_id, topic_id, period_start, grain, metric_id, counting, direction, value, coverage)`
 - `card`, `card_place`, `card_entity`, `card_topic`, `card_evidence`, and `evidence`
 
-### 3. Archive verified evidence cards (`card`)
+### 3. Search and archive evidence cards (`card`)
+
+Search active cards by metadata, archived Markdown, or evidence quotations and claims.
+Repeat `--place` to include several places and their ancestors and descendants. A `--topic`
+filter also matches descendant topics. `--limit` defaults to 20 and accepts 1–100.
+
+```bash
+region-atlas --json card search [--place PLACE ...] [--layer LAYER] [--kind KIND] [--topic TOPIC] [-q QUERY] [--public-only] [--limit N]
+```
 
 Emit a structured regional synthesis card with verbatim-checked quotations (from `http(s)://` URLs, `work:arxiv:<id>`, or an allowed `--vault` note path):
 
@@ -98,9 +117,11 @@ region-atlas --json dig \
 
 `--agent` accepts either a fallback chain (`profile:deep`, `profile:light`) or a pinned `<runner>/<model>` (with optional `--effort low|medium|high`).
 
-### 5. Register standalone interactive HTML views (`view`)
+### 5. Register dual-representation views (`view`)
 
-Archive a standalone interactive HTML dashboard under `~/.local/share/region-atlas/views/<slug>/` and index it on the map stream (re-registering the same `--slug` automatically supersedes the previous revision):
+Register standalone HTML for interactive use and optional Markdown and JSON for headless use.
+The view appears in the map stream. Re-registering the same `--slug` supersedes the previous
+revision.
 
 ```bash
 region-atlas --json view register dashboard.html \
@@ -109,11 +130,26 @@ region-atlas --json view register dashboard.html \
   --summary "Interactive comparison across hubs" \
   --place place:hub:hong-kong \
   --place place:csa:148:target \
+  [--markdown summary.md] [--data data.json] \
   [--topic topic:ai] \
   [--private]
 
 region-atlas --json view list
+region-atlas --json view show <slug_or_card_id>
 ```
+
+`view show` reads the active revision and returns its metadata, Markdown text, and parsed JSON
+when those companions are available.
+
+Standalone HTML views open in a normal browser tab or a sandboxed iframe. Define the view's own
+`:root` CSS variables, fonts, and styles so it renders independently of chat or IDE iframe theme
+tokens. An inline preview can steer the map from its script with `postMessage`.
+
+```js
+window.parent.postMessage({type: "region-atlas:focus", place_id: "place:hub:hong-kong"}, "*");
+```
+
+Use `corridor_id` with a `corridor:<place_id>~<place_id>` value to focus a corridor.
 
 ### 6. Serve the local map and sandboxed views
 

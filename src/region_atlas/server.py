@@ -131,15 +131,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_view(self, raw_slug: str) -> None:
         slug = raw_slug.removesuffix("/")
-        if not dig.SLUG_RE.match(slug):
+        filename, mime = "index.html", "text/html"
+        for suffix, name, content_type in (
+            (".md", "index.md", "text/markdown"),
+            (".json", "data.json", "application/json"),
+        ):
+            if raw_slug.endswith(suffix):
+                slug = raw_slug.removesuffix(suffix)
+                filename, mime = name, content_type
+                break
+        if not dig.SLUG_RE.fullmatch(slug):
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         views_root = (self.app.workspace / "views").resolve()
-        target = (views_root / slug / "index.html").resolve()
+        target = (views_root / slug / filename).resolve()
         if not target.is_relative_to(views_root) or not target.is_file():
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
-        body = target.read_bytes()
+        try:
+            body = target.read_bytes()
+        except FileNotFoundError:
+            return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", f"{mime}; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -246,6 +259,12 @@ def get_events(handler: Handler, query: dict[str, list[str]]) -> None:
 def get_profile(handler: Handler, query: dict[str, list[str]]) -> None:
     with handler.app.db() as con:
         handler.send_json(api.profile(con, parse_view(query, con), query["place"][0]))
+
+
+@route("/api/views")
+def get_views(handler: Handler, query: dict[str, list[str]]) -> None:
+    with handler.app.db() as con:
+        handler.send_json({"views": dig.list_views(con, query.get("q", [""])[0])})
 
 
 @route("/api/sessions")

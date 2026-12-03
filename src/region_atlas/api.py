@@ -10,11 +10,12 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from region_atlas.ids import corridor_places
+from region_atlas.ids import corridor_id, corridor_places
 from region_atlas.metrics import ALL_TOPICS, PLACE_ROLES, TOPIC_CLOSURE
 from region_atlas.store import rollup_cte
 
@@ -472,22 +473,25 @@ def _metric_cards(
 
 
 def _corridor_cards(
-    con: duckdb.DuckDBPyConnection, view: View, by_id: dict[str, Any]
+    con: duckdb.DuckDBPyConnection, view: View, by_id: dict[str, Any], target: str | None = None
 ) -> list[dict[str, Any]]:
     metric_id = CORRIDOR_METRICS.get(view.layer)
     if metric_id is None:
         return []
     out = []
-    corridor_ids = _corridor_ids(con, metric_id)
+    corridor_ids = [target] if target else _corridor_ids(con, metric_id)
     series = _metric_series(con, metric_id, corridor_ids, view, counting="whole")
     previous = _previous_totals(con, metric_id, corridor_ids, view, counting="whole")
     merged: dict[str, dict[str, Any]] = {}
     flows: dict[str, dict[tuple[str, str], float]] = defaultdict(dict)
     for (scope, direction), pts in series.items():
         a, b = corridor_places(scope)
-        if a not in by_id or b not in by_id or not view.crosses(by_id[a], by_id[b]):
+        if a not in by_id or b not in by_id:
             continue
-        if {by_id[a]["level"], by_id[b]["level"]} - set(view.place_levels):
+        if not target and (
+            not view.crosses(by_id[a], by_id[b])
+            or {by_id[a]["level"], by_id[b]["level"]} - set(view.place_levels)
+        ):
             continue
         card = merged.setdefault(
             scope,
@@ -946,16 +950,16 @@ def profile(con: duckdb.DuckDBPyConnection, view: View, place_id: str) -> dict[s
         "window": [str(view.start), str(view.end)],
         "previous_window": [str(prev.start), str(prev.end)],
         "previous_missing": _uncovered_sources(con, with_sql, params, prev),
+        "not_ingested": _uncovered_sources(con, with_sql, params, view),
         "groups": groups,
         "topics": [_rounded(t) for t in topics],
     }
 
 
 def _uncovered_sources(
-    con: duckdb.DuckDBPyConnection, with_sql: str, params: list[Any], prev: View
+    con: duckdb.DuckDBPyConnection, with_sql: str, params: list[Any], window: View
 ) -> list[str]:
-    """Sources of the scoped events that were not ingested over all of the previous window, or
-    reported a gap in it: their "previous" values are unknown, not zero."""
+    """Scoped event sources with incomplete ingest coverage during the given window."""
     sources = [
         r[0]
         for r in con.execute(
@@ -968,19 +972,19 @@ def _uncovered_sources(
     for source in sources:
         gap = con.execute(
             "SELECT count(*) FROM source_gap WHERE source = ? AND period_start <= ? AND period_end >= ?",
-            [source, prev.end, prev.start],
+            [source, window.end, window.start],
         ).fetchone()
         windows = con.execute(
             "SELECT period_start, period_end FROM ingest_window WHERE source = ?"
             " AND period_start <= ? AND period_end >= ? ORDER BY period_start",
-            [source, prev.end, prev.start],
+            [source, window.end, window.start],
         ).fetchall()
-        reached = prev.start
+        reached = window.start
         for start, end in windows:
             if start > reached:
                 break
             reached = max(reached, end + timedelta(days=1))
-        if (gap and gap[0]) or reached <= prev.end:
+        if (gap and gap[0]) or reached <= window.end:
             missing.append(source)
     return missing
 
@@ -1007,3 +1011,182 @@ def sessions(con: duckdb.DuckDBPyConnection, q: str = "", limit: int = 200) -> d
     )
     by_id = {p["place_id"]: p for p in places(con)}
     return {"cards": [hydrate(con, r, by_id) for r in rows]}
+
+
+def related_places(con: duckdb.DuckDBPyConnection, ids: list[str]) -> set[str]:
+    """Union of ancestors and descendants, without expanding into siblings."""
+    today = date.today()
+    down = con.execute(
+        """
+        WITH RECURSIVE down(id) AS (
+            SELECT unnest(?::VARCHAR[]) UNION
+            SELECT pr.child FROM down JOIN place_relation pr ON pr.parent = down.id
+            WHERE ? BETWEEN pr.valid_from AND pr.valid_to AND pr.relation <> 'treated_as'
+        ) SELECT id FROM down""",
+        [ids, today],
+    ).fetchall()
+    return ancestors(con, ids, today) | {r[0] for r in down}
+
+
+def require_places(con: duckdb.DuckDBPyConnection, ids: list[str]) -> dict[str, Any]:
+    rows = _rows(
+        con,
+        """SELECT entity_id AS place_id, kind AS level, name, lat, lon FROM entity
+                        WHERE entity_type = 'place' AND list_contains(?, entity_id)""",
+        [ids],
+    )
+    found = {r["place_id"]: r for r in rows}
+    if missing := set(ids) - found.keys():
+        raise ValueError(f"unknown place IDs: {sorted(missing)}")
+    return found
+
+
+def archive_text(workspace: Path, directory: str, relative: str | None) -> str | None:
+    if not relative:
+        return None
+    path = (workspace / relative).resolve()
+    if path.is_relative_to((workspace / directory).resolve()) and path.is_file():
+        return path.read_text(encoding="utf-8")
+    return None
+
+
+def card_body(workspace: Path, card: dict[str, Any]) -> str | None:
+    if card["kind"] == "view":
+        return archive_text(workspace, "views", card["attrs"].get("markdown_file"))
+    return archive_text(workspace, "cards", card.get("body_path") or f"cards/{card['card_id']}.md")
+
+
+def evidence_counts(card: dict[str, Any]) -> dict[str, int]:
+    items = card["evidence"]
+    return {"verified": sum(bool(e["verified"]) for e in items), "total": len(items)}
+
+
+def active_card_rows(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    footprints: list[set[str]],
+    kinds: list[str],
+    layer: str | None,
+    topic: str | None,
+    public_only: bool,
+    attrs_topics: bool = False,
+) -> list[dict[str, Any]]:
+    conditions = ["NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)"]
+    params: list[Any] = []
+    for footprint in footprints:
+        conditions.append("""EXISTS (SELECT 1 FROM card_place cp WHERE cp.card_id = c.card_id
+                                  AND list_contains(?, cp.place_id))""")
+        params.append(sorted(footprint))
+    if kinds:
+        conditions.append("list_contains(?, c.kind)")
+        params.append(kinds)
+    if layer:
+        conditions.append("c.layer = ?")
+        params.append(layer)
+    if public_only:
+        conditions.append("c.visibility = 'public'")
+    prefix = ""
+    if topic and topic != ALL_TOPICS:
+        prefix = f"WITH RECURSIVE {TOPIC_CLOSURE}"
+        match = "EXISTS (SELECT 1 FROM card_topic ct WHERE ct.card_id = c.card_id AND ct.topic_id = t.topic_id)"
+        if attrs_topics:
+            match += """ OR t.topic_id IN (c.attrs->>'topic', c.attrs->>'$.trigger.topic')
+                         OR json_contains(c.attrs->'topics', to_json(t.topic_id))"""
+        conditions.append(f"EXISTS (SELECT 1 FROM topic_up t WHERE t.ancestor = ? AND ({match}))")
+        params.append(topic)
+    return _rows(
+        con,
+        f"""{prefix} SELECT c.* REPLACE (as_of::VARCHAR AS as_of) FROM card c
+        WHERE {" AND ".join(conditions)}
+        ORDER BY c.kind IN ('view', 'dig') DESC, c.as_of DESC, c.card_id DESC""",
+        params,
+    )
+
+
+def brief(
+    con: duckdb.DuckDBPyConnection,
+    workspace: Path,
+    scope_spec: str,
+    *,
+    topic: str = ALL_TOPICS,
+    days: int | None = None,
+    public_only: bool = False,
+) -> dict[str, Any]:
+    if days is not None and days < 1:
+        raise ValueError("days must be at least 1")
+    if "~" in scope_spec or scope_spec.startswith("corridor:"):
+        a, b = corridor_places("corridor:" + scope_spec.removeprefix("corridor:"))
+        scope = corridor_id(a, b)
+        ids = [a, b]
+    else:
+        scope = scope_spec
+        ids = [scope]
+    targets = require_places(con, ids)
+    corridor = len(ids) == 2
+    zoom = 5.0 if any(p["level"] in ("hub", "subnational") for p in targets.values()) else 1.5
+    footprints = (
+        [ancestors(con, [p], date.today()) for p in ids] if corridor else [related_places(con, ids)]
+    )
+    touching = sorted(set.union(*footprints))
+    by_id = {p["place_id"]: p for p in places(con)} | targets
+    windows = layer_windows(con)
+    layers: dict[str, Any] = {}
+    result: dict[str, Any] = {"scope": scope, "topic": topic, "layers": layers, "syntheses": []}
+    for layer in LAYERS:
+        end = date.fromisoformat(windows[layer]["end"])
+        start = (
+            end - timedelta(days=days)
+            if days is not None
+            else date.fromisoformat(windows[layer]["start"])
+        )
+        view = View(layer, start, end, topic, zoom)
+        metrics = (
+            _corridor_cards(con, view, targets, scope)
+            if corridor
+            else _metric_cards(con, view, ids, targets)
+        )
+        compact = []
+        for metric in metrics:
+            item = {k: metric[k] for k in ("metric", "title", "value", "previous", "gap")}
+            if corridor:
+                unit = con.execute(
+                    "SELECT unit FROM metric_def WHERE metric_id = ?", [metric["metric"]]
+                ).fetchone()
+                item.update(unit=unit[0] if unit else "", directions=metric["directions"])
+            else:
+                item["unit"] = metric["unit"]
+            compact.append(item)
+        entry: dict[str, Any] = {
+            "window": {"start": str(start), "end": str(end)},
+            "metrics": compact,
+        }
+        layers[layer] = entry
+        if not corridor and scope != "place:m49:001":
+            detail = profile(con, view, scope)
+            entry["profile"] = {
+                "groups": [{**g, "rows": g["rows"][:5]} for g in detail["groups"]],
+                "topics": detail["topics"][:5],
+                "not_ingested": detail["not_ingested"],
+            }
+        if layer == "policy":
+            result["instruments"] = instrument_cards(con, view, touching, by_id)[:5]
+        if layer == "opinion":
+            result["markets"] = market_cards(con, view, touching, by_id)[:5]
+    for row in active_card_rows(
+        con,
+        footprints=footprints,
+        kinds=["dig", "view"],
+        layer=None,
+        topic=topic,
+        public_only=public_only,
+        attrs_topics=True,
+    ):
+        card = hydrate(con, row, by_id)
+        body = card_body(workspace, card)
+        card.update(
+            summary=card["attrs"].get("summary"),
+            body=body[:4000] if body else body,
+            evidence_counts=evidence_counts(card),
+        )
+        result["syntheses"].append(card)
+    return result

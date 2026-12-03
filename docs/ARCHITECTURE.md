@@ -97,11 +97,25 @@ latest data and spans 8 weeks for research, capital, and opinion, 3 years for po
 years for talent. Once the user sets dates, switching layers keeps them; an empty window says
 so in the stream with the layer's data range and an offer to show its default window.
 
-The stream puts metric cards first (place metrics in registry order, so company rounds come
-before funds, then corridors whose arc crosses the view), then instrument cards (policy) or
-market cards (opinion), then stored cards whose place, or an ancestor of a place in view, is in
-view. Superseded cards are hidden. Cards without places never reach the map: the stream header
-counts those on the layer and window, and `/api/unplaced` lists them with a text filter.
+The UI orders the stream with the pinned card first, then metric cards, view and dig syntheses,
+instrument and market cards, and highlight and reading cards. Place metrics stay in registry
+order, so company rounds come before funds, followed by metrics for corridors whose arcs cross
+the view. When available, the selection's profile appears just below the pinned card or at the
+top. The `All | Syntheses | Highlights` filter pills keep metrics and the profile visible.
+`Syntheses` shows view and dig cards, and `Highlights` shows the other non-metric cards.
+Stored cards match places in view or their ancestors, and superseded cards are hidden. The
+stream header counts unplaced cards on the layer and window, and `/api/unplaced` lists them
+with a text filter.
+
+The top-bar **Views** list fetches active view cards from `/api/views`. Its `q` filter matches
+the title, slug, or summary. Choosing a view pins it and focuses its places on the map. An
+inline preview opens a sandboxed `<iframe class="view-frame">` with scripts enabled. Stream
+updates keep the open iframe attached to the DOM, including while its card is hidden, so the
+view retains its browsing context and interaction state.
+
+The map accepts `region-atlas:focus` messages when `event.source` matches the `contentWindow`
+of a visible view preview. It validates `place_id` or a `corridor_id` with two distinct ends
+against known places, then focuses the map and pins the sending view.
 
 A bounding box with west greater than east crosses the antimeridian; the page wraps MapLibre's
 unbounded longitudes into one. Metrics whose events are all year-precision (`person.moved`) use
@@ -184,16 +198,34 @@ served page's console.
 back to source offsets. Parsed PDFs drop dashes and Markdown adds emphasis marks, so punctuation
 cannot be part of the check; a quotation of fewer than 12 letters or digits never verifies.
 
-## Headless SQL, cards, and standalone HTML views
+## Headless brief, SQL, cards, and dual-representation views
 
-`cli.py` exposes three non-ingest command groups that skip loading `$XDG_CONFIG_HOME/region-atlas/env`
-so agent sessions cannot inherit ingest credentials:
+These CLI commands skip loading `$XDG_CONFIG_HOME/region-atlas/env`.
 
-- `sql`: runs `dig.query_con` on a read-only connection (`SET enable_external_access = false` inside
-  a rolled-back transaction, capped at 200 rows).
-- `card emit | show | export`: validates places, captures and checks evidence quotations with
-  `evidence.locate`, preserves `private` visibility across `supersedes`, and exports drafts.
-- `view register | list`: archives standalone HTML files under `views/<slug>/<card_id>.html`,
-  updates `views/<slug>/index.html` atomically, supersedes prior revisions of the same slug, and
-  serves `/views/<slug>` under an opaque `Content-Security-Policy: sandbox` header so embedded scripts
-  cannot access same-origin `/api/*` endpoints.
+- `brief` assembles a read-only dossier for a place or corridor using the map's per-layer
+  windows. `--days` changes each lookback from its layer's window end. The dossier includes
+  compact metrics with coverage gaps and previous values, corridor directions, place profiles
+  where available, policy instruments, markets, and active view and dig syntheses with evidence
+  counts. `--topic` selects the topic and `--public-only` filters the syntheses by visibility.
+- `sql` runs `dig.query_con` on a read-only connection with external access disabled inside
+  a rolled-back transaction and caps output at 200 rows.
+- `card search` returns active cards with excerpts and evidence counts. It matches text
+  case-insensitively in titles, questions, summaries, archived Markdown, evidence quotations
+  and claims, and card attributes. Filters include place (with ancestors and descendants),
+  layer, kind, topic (with descendants), and public visibility.
+- `card emit`, `card show`, and `card export` handle card storage, inspection, and draft export.
+  Emission validates places, checks quotations with `evidence.locate`, and preserves `private`
+  visibility across `supersedes`.
+- `view register` takes standalone HTML and optional `--markdown` and `--data` companions.
+  Under `views/<slug>/`, it writes immutable `<card_id>.{html,md,json}` archives for the supplied
+  files and atomically replaces each current pointer (`index.html`, `index.md`, `data.json`).
+  Re-registering the slug supersedes its active card, inherits private visibility, and removes
+  the pointers for omitted companions. If registration fails, it rolls back the database
+  transaction, restores the previous pointers, and removes the new archives.
+- `view list` lists active views. `view show <slug_or_card_id>` resolves an active revision and
+  returns its metadata, archived Markdown text, and parsed JSON data when present.
+
+The local server serves the active files at `/views/<slug>` (HTML), `/views/<slug>.md`
+(Markdown), and `/views/<slug>.json` (JSON). These routes use `Content-Security-Policy: sandbox`
+with scripts allowed and an opaque origin, which isolates view scripts from the map's same-origin
+`/api/*` endpoints.

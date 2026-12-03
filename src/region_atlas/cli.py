@@ -33,7 +33,7 @@ app.add_typer(view_app, name="view")
 
 Since = Annotated[str, typer.Option("--since", help="First day, YYYY-MM-DD.")]
 Until = Annotated[str, typer.Option("--until", help="Last day, YYYY-MM-DD.")]
-NON_INGEST_COMMANDS = {"serve", "sql", "card", "view", "dig"}
+NEEDS_ENV = {"ingest", "refresh"}
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def main(
 ) -> None:
     ctx.obj = Context(workspace=data_dir().resolve(), as_json=as_json)
     # Ingest credentials; non-ingest and session-facing commands skip them so dig sessions never inherit them.
-    if ctx.invoked_subcommand not in NON_INGEST_COMMANDS:
+    if ctx.invoked_subcommand in NEEDS_ENV:
         try:
             load_env()
         except WorkspaceError as exc:
@@ -388,6 +388,10 @@ def view_register(
         typer.Option("--place", help="Place ID (optionally `:role`, e.g. place:hub:hong-kong)."),
     ],
     summary: Annotated[str | None, typer.Option("--summary", help="Short summary.")] = None,
+    markdown: Annotated[
+        Path | None, typer.Option("--markdown", help="Companion Markdown file.")
+    ] = None,
+    data: Annotated[Path | None, typer.Option("--data", help="Companion JSON file.")] = None,
     layer: Annotated[str | None, typer.Option("--layer", help="Optional layer filter.")] = None,
     since: Annotated[str | None, typer.Option("--since", help="Optional window start.")] = None,
     until: Annotated[str | None, typer.Option("--until", help="Optional window end.")] = None,
@@ -408,6 +412,8 @@ def view_register(
             title=title,
             places=[_parse_place_arg(p) for p in place],
             summary=summary,
+            markdown_path=markdown.expanduser() if markdown else None,
+            data_path=data.expanduser() if data else None,
             layer=layer,
             window_start=w_start,
             window_end=w_end,
@@ -418,6 +424,100 @@ def view_register(
         fail(str(exc))
     text = f"{report['card_id']}  {report['pointer']}  ({report['visibility']})"
     emit(ctx, report, text)
+
+
+@view_app.command("show")
+def view_show(
+    ctx: typer.Context, target: Annotated[str, typer.Argument(help="Active view slug or card ID.")]
+) -> None:
+    """Inspect an active view by slug or card ID."""
+    try:
+        card = dig.show_view(dig.Broker(ctx.obj.workspace), target)
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    lines = [f"{card['card_id']}  [{card['visibility']}]  {card['pointer']}  {card['title']}"]
+    for key in ("markdown", "data"):
+        if pointer := card["attrs"].get(f"{key}_pointer"):
+            lines.append(f"{key}: {pointer}")
+    lines.append(card["markdown"] or card["attrs"].get("summary") or "")
+    emit(ctx, card, "\n".join(lines))
+
+
+@card_app.command("search")
+def card_search(
+    ctx: typer.Context,
+    place: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--place",
+            help="Include this place, its ancestors and descendants. Repeat for more places.",
+        ),
+    ] = None,
+    layer: Annotated[str | None, typer.Option("--layer", help="Filter by layer.")] = None,
+    kind: Annotated[
+        str | None, typer.Option("--kind", help="Card kind: dig, view, highlight or reading.")
+    ] = None,
+    topic: Annotated[
+        str | None, typer.Option("--topic", help="Topic ID, including descendant topics.")
+    ] = None,
+    query: Annotated[
+        str, typer.Option("--query", "-q", help="Text to find in cards, Markdown or evidence.")
+    ] = "",
+    public_only: Annotated[bool, typer.Option(help="Return only public cards.")] = False,
+    limit: Annotated[int, typer.Option("--limit", help="Maximum cards to return (1–100).")] = 20,
+) -> None:
+    """Search active cards, their evidence, and their archived text."""
+    try:
+        cards = dig.search_cards(
+            dig.Broker(ctx.obj.workspace),
+            places=place,
+            layer=layer,
+            kind=kind,
+            topic=topic,
+            query=query,
+            public_only=public_only,
+            limit=limit,
+        )
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    emit(
+        ctx,
+        cards,
+        "\n".join(
+            f"{c['card_id']}  [{c['kind']}/{c['visibility']}]  {c['title']}\n  {c['excerpt']}"
+            for c in cards
+        )
+        or "no cards",
+    )
+
+
+@app.command("brief")
+def brief(
+    ctx: typer.Context,
+    scope: Annotated[str, typer.Argument(help="Place ID or corridor (place:A~place:B).")],
+    topic: Annotated[str, typer.Option("--topic", help="Topic ID for the brief.")] = api.ALL_TOPICS,
+    days: Annotated[
+        int | None, typer.Option("--days", help="Days to look back from each layer's window end.")
+    ] = None,
+    public_only: Annotated[bool, typer.Option(help="Include only public syntheses.")] = False,
+) -> None:
+    """Summarize a place or corridor across layers."""
+    try:
+        with connect(ctx.obj.workspace, read_only=True) as con:
+            report = api.brief(
+                con, ctx.obj.workspace, scope, topic=topic, days=days, public_only=public_only
+            )
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    lines = [f"{report['scope']}  [{topic}]"]
+    for layer, entry in report["layers"].items():
+        window = entry["window"]
+        lines.append(f"\n{layer}  {window['start']} – {window['end']}")
+        lines.extend(f"  {m['title']}: {m['value']} {m['unit']}" for m in entry["metrics"])
+    for section in ("syntheses", "instruments", "markets"):
+        lines.append(f"\n{section} ({len(report[section])})")
+        lines.extend(f"  {c['title']}" for c in report[section])
+    emit(ctx, report, "\n".join(lines))
 
 
 @view_app.command("list")

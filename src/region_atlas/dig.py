@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -32,7 +33,7 @@ from region_atlas import api, steps
 from region_atlas.evidence import store_evidence
 from region_atlas.http import SourceError, request
 from region_atlas.ids import event_id, question_key, split_id, ulid
-from region_atlas.store import insert_rows, store_path
+from region_atlas.store import connect, insert_rows, store_path
 
 Emit = Callable[[str, dict[str, Any]], None]
 MAX_QUERY_ROWS = 200
@@ -1136,6 +1137,8 @@ def register_view(
     title: str,
     places: list[dict[str, str]],
     summary: str | None = None,
+    markdown_path: Path | None = None,
+    data_path: Path | None = None,
     layer: str | None = None,
     window_start: date | None = None,
     window_end: date | None = None,
@@ -1149,7 +1152,7 @@ def register_view(
 
     if not store_path(broker.workspace).exists():
         raise WorkspaceError(f"no store at {store_path(broker.workspace)}; run `region-atlas init`")
-    if not SLUG_RE.match(slug):
+    if not SLUG_RE.fullmatch(slug):
         raise ValueError("slug must match ^[a-z0-9][a-z0-9_-]{0,63}$")
     clean_title = title.strip()
     if not clean_title:
@@ -1167,6 +1170,32 @@ def register_view(
     if not raw:
         raise ValueError("view HTML file is empty")
     digest = hashlib.sha256(raw).hexdigest()
+    files: dict[str, bytes | None] = {"index.html": raw}
+    card_id = ulid()
+    archive_rel = f"views/{slug}/{card_id}.html"
+    attrs = {"slug": slug, "summary": summary, "sha256": digest, "file": archive_rel}
+    pointers = {}
+    for key, path, name in (
+        ("markdown", markdown_path, "index.md"),
+        ("data", data_path, "data.json"),
+    ):
+        files[name] = None
+        if path is None:
+            continue
+        if not path.is_file():
+            raise ValueError(f"not a file: {path}")
+        content = path.read_bytes()
+        text = content.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"empty {key} file")
+        if key == "data":
+            json.loads(text)
+        suffix = Path(name).suffix
+        files[name] = content
+        attrs[f"{key}_file"] = f"views/{slug}/{card_id}{suffix}"
+        pointers[f"{key}_pointer"] = f"/views/{slug}{suffix}"
+        attrs[f"{key}_sha256"] = hashlib.sha256(content).hexdigest()
+    attrs.update(pointers)
 
     sources: dict[str, SourceText] = {}
     for item in evidence or []:
@@ -1174,10 +1203,10 @@ def register_view(
         if ref and ref not in sources:
             sources[ref] = fetch_source(broker, ref)
 
-    card_id = ulid()
     view_dir = broker.workspace / "views" / slug
+    if view_dir.is_symlink():
+        raise ValueError("view directory cannot be a symlink")
     view_dir.mkdir(parents=True, exist_ok=True)
-    archive_rel = f"views/{slug}/{card_id}.html"
 
     with broker.db() as con:
         known = {
@@ -1246,9 +1275,7 @@ def register_view(
                     supersedes,
                     "private" if is_private else "public",
                     producer,
-                    json.dumps(
-                        {"slug": slug, "summary": summary, "sha256": digest, "file": archive_rel}
-                    ),
+                    json.dumps(attrs),
                 ],
             )
             insert_rows(
@@ -1265,11 +1292,31 @@ def register_view(
             insert_rows(
                 con, "card_evidence", [{"card_id": card_id, "evidence_id": e} for e in evidence_ids]
             )
-            (broker.workspace / archive_rel).write_bytes(raw)
-            tmp_index = view_dir / f".index.{card_id}.tmp"
-            tmp_index.write_bytes(raw)
-            tmp_index.replace(view_dir / "index.html")
-            con.execute("COMMIT")
+            with (
+                tempfile.TemporaryDirectory(dir=view_dir) as staging,
+                contextlib.ExitStack() as undo,
+            ):
+                for name, payload in files.items():
+                    pointer = view_dir / name
+                    staged = Path(staging) / name
+                    if payload is not None:
+                        archive = view_dir / f"{card_id}{pointer.suffix}"
+                        with archive.open("xb") as output:
+                            undo.callback(archive.unlink, missing_ok=True)
+                            output.write(payload)
+                        staged.write_bytes(payload)
+                    if pointer.is_file() or pointer.is_symlink():
+                        backup = staged.with_suffix(".backup" + pointer.suffix)
+                        os.link(pointer, backup, follow_symlinks=False)
+                        undo.callback(backup.replace, pointer)
+                    elif not pointer.exists():
+                        undo.callback(pointer.unlink, missing_ok=True)
+                    if payload is None:
+                        pointer.unlink(missing_ok=True)
+                    else:
+                        staged.replace(pointer)
+                con.execute("COMMIT")
+                undo.pop_all()
         except Exception:
             con.execute("ROLLBACK")
             raise
@@ -1280,11 +1327,12 @@ def register_view(
         "supersedes": supersedes,
         "visibility": "private" if is_private else "public",
         "sha256": digest,
+        **pointers,
         "evidence": report,
     }
 
 
-def list_views(con: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+def list_views(con: duckdb.DuckDBPyConnection, q: str = "") -> list[dict[str, Any]]:
     """Current standalone HTML views, newest first."""
     rows = api._rows(
         con,
@@ -1294,8 +1342,92 @@ def list_views(con: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
                c.status, c.visibility, c.producer, c.attrs
         FROM card c
         WHERE c.kind = 'view' AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
+          AND (contains(lower(c.title), lower(?)) OR contains(lower(c.attrs->>'slug'), lower(?))
+               OR contains(lower(coalesce(c.attrs->>'summary', '')), lower(?)))
         ORDER BY c.as_of DESC, c.card_id
         """,
+        [q, q, q],
     )
     by_id = {p["place_id"]: p for p in api.places(con)}
     return [api.hydrate(con, r, by_id) for r in rows]
+
+
+def show_view(broker: Broker, target: str) -> dict[str, Any]:
+    with connect(broker.workspace, read_only=True) as con:
+        rows = api._rows(
+            con,
+            """SELECT c.* REPLACE (as_of::VARCHAR AS as_of) FROM card c
+            WHERE c.kind = 'view' AND ((c.attrs->>'slug') = ? OR c.card_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)""",
+            [target, target],
+        )
+        if not rows:
+            raise ValueError(f"no active view {target}")
+        card = api.hydrate(con, rows[0])
+    attrs = card["attrs"]
+    data = api.archive_text(broker.workspace, "views", attrs.get("data_file"))
+    card.update(
+        slug=attrs.get("slug"),
+        markdown=api.card_body(broker.workspace, card),
+        data=json.loads(data) if data is not None else None,
+    )
+    return card
+
+
+def search_cards(
+    broker: Broker,
+    *,
+    places: list[str] | None = None,
+    layer: str | None = None,
+    kind: str | None = None,
+    topic: str | None = None,
+    query: str = "",
+    public_only: bool = False,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    if not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100")
+    if layer is not None and layer not in api.LAYERS:
+        raise ValueError(f"unknown layer: {layer}")
+    if kind is not None and kind not in {"dig", "view", "highlight", "reading"}:
+        raise ValueError(f"unknown kind: {kind}")
+    needle = query.strip().lower()
+    out = []
+    with connect(broker.workspace, read_only=True) as con:
+        footprints = []
+        if places:
+            api.require_places(con, places)
+            footprints.append(api.related_places(con, places))
+        rows = api.active_card_rows(
+            con,
+            footprints=footprints,
+            kinds=[kind] if kind else [],
+            layer=layer,
+            topic=topic,
+            public_only=public_only,
+        )
+        by_id = {p["place_id"]: p for p in api.places(con)}
+        for row in rows:
+            card = api.hydrate(con, row, by_id)
+            body = api.card_body(broker.workspace, card)
+            summary = card["attrs"].get("summary")
+            fields = [body, summary, card["title"], card["question"]]
+            for evidence in card["evidence"]:
+                fields.extend([evidence["quote"], evidence["claim"]])
+            fields.append(json.dumps(card["attrs"], ensure_ascii=False))
+            match = next(
+                (s for s in fields if isinstance(s, str) and s and needle in s.lower()), None
+            )
+            if needle and match is None:
+                continue
+            snippet = match or ""
+            offset = max(0, min(snippet.lower().find(needle) - 60, len(snippet) - 200))
+            card.update(
+                summary=summary,
+                excerpt=snippet[offset : offset + 200],
+                evidence_counts=api.evidence_counts(card),
+            )
+            out.append(card)
+            if len(out) == limit:
+                break
+    return out

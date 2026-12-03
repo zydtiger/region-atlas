@@ -56,11 +56,24 @@ Credentials live in `$XDG_CONFIG_HOME/region-atlas/env` (`~/.config/region-atlas
 
 ## Query, Cards, and Views
 
+Start with a `brief` for a place or corridor, then search existing cards or query individual
+metrics and store tables.
+
 ```bash
+uv run region-atlas --json brief place:hub:hong-kong --topic topic:ai --days 90 --public-only
+uv run region-atlas --json card search --place place:hub:hong-kong --kind dig -q "AI" --public-only
 uv run region-atlas metrics query --metric papers --topic topic:ai --scope place:csa:148
 uv run region-atlas sql "SELECT entity_id, name FROM entity WHERE kind = 'hub'"
 uv run region-atlas card emit --file card.json
-uv run region-atlas view register report.html --slug report --title "Report" --place place:hub:hong-kong
+```
+
+Register interactive HTML with optional Markdown and JSON companions. Open the HTML from the
+map's **Views** list or read the active revision and its companions with `view show`.
+
+```bash
+uv run region-atlas view register report.html --slug report --title "Report" \
+  --place place:hub:hong-kong --markdown summary.md --data data.json
+uv run region-atlas --json view show report
 ```
 
 ## Map

@@ -7,6 +7,7 @@ const state = {
   layer: "research", topic: "topic:*", bloc: "", start: null, end: null, places: [], cards: [], digs: [],
   windows: {}, touched: false, unplaced: 0, unplacedOpen: false, unplacedQuery: "",
   sessionsOpen: false, sessionsQuery: "", sessions: [],
+  viewsOpen: false, viewsQuery: "", views: [], previews: new Set(), streamFilter: "all",
   open: new Set(), closed: new Set(),
   focus: null, // { ids, label, corridor? }: the clicked place or corridor the stream is narrowed to
   profile: null, // { key, data } for a focused place
@@ -175,6 +176,12 @@ async function boot(saved) {
     refresh();
   };
   $("sessions-toggle").onclick = openSessions;
+  $("views-toggle").onclick = async () => {
+    state.viewsOpen = true;
+    state.sessionsOpen = state.unplacedOpen = false;
+    await loadViews();
+    renderStream();
+  };
   // Restore the view from the URL: layer, topic, bloc, window, focus.
   setLayer(meta.layers.includes(saved.layer) ? saved.layer : state.layer);
   if (meta.topics.some((t) => t.topic_id === saved.topic)) state.topic = $("topic").value = saved.topic;
@@ -274,7 +281,7 @@ async function refresh() {
   state.mapPlaces = mapData.places;
   legend(mapData, maxPlace, maxArc);
   // The selection lasts while its places are drawn at this zoom level.
-  if (state.focus && !state.focus.ids.every((id) => mapData.places.some((p) => p.place_id === id))) {
+  if (state.focus && !state.focus.keep && !state.focus.ids.every((id) => mapData.places.some((p) => p.place_id === id))) {
     state.focus = null;
   }
   drawFocus();
@@ -323,9 +330,10 @@ function legend(mapData, maxPlace, maxArc) {
 function drawFocus() {
   if (!map.getSource("focus-points")) return;
   const f = state.focus;
-  const drawn = f ? f.ids.map((id) => (state.mapPlaces || []).find((p) => p.place_id === id)).filter(Boolean) : [];
+  const drawn = f ? f.ids.map((id) => (state.mapPlaces || []).find((p) => p.place_id === id) ||
+    state.places.find((p) => p.place_id === id)).filter(Boolean) : [];
   const maxPlace = Math.max(0, ...(state.mapPlaces || []).map((p) => p.value));
-  map.getSource("focus-points").setData(fc(drawn.map((p) => point(p, { radius: radiusFor(maxPlace ? Math.sqrt(p.value / maxPlace) : 0) }))));
+  map.getSource("focus-points").setData(fc(drawn.map((p) => point(p, { radius: radiusFor(maxPlace ? Math.sqrt((p.value || 0) / maxPlace) : 0) }))));
   map.getSource("focus-lines").setData(fc(f?.corridor && drawn.length === 2
     ? [{ type: "Feature", geometry: { type: "LineString", coordinates: arc(drawn[0], drawn[1]) }, properties: {} }] : []));
 }
@@ -421,16 +429,18 @@ function cardHtml(c) {
     c.status === "streaming" ? '<span class="badge">streaming…</span>' : "",
   ].join("");
   const attrs = c.attrs || {};
-  const viewLink = c.kind === "view" && /^\/views\/[a-z0-9][a-z0-9_-]{0,63}$/.test(c.pointer || "")
-    ? ` · <a href="${esc(c.pointer)}" target="_blank" rel="noopener noreferrer">open view</a>` : "";
-  const link = /^https?:\/\//i.test(attrs.url || "") ? ` · <a href="${esc(attrs.url)}" target="_blank" rel="noopener noreferrer">source</a>` : viewLink;
+  const viewLink = c.kind === "view" && /^\/views\/[a-z0-9][a-z0-9_-]{0,63}$/.test(c.pointer || "");
+  const link = /^https?:\/\//i.test(attrs.url || "") ? ` · <a href="${esc(attrs.url)}" target="_blank" rel="noopener noreferrer">source</a>` : "";
   const why = attrs.reason || attrs.why_it_matters || attrs.summary || "";
   const failed = c.status === "failed" ? `<div class="step-error">${esc(c.error || "The session failed.")}</div>` : "";
   const body = c.body ? `<div class="body md">${renderMarkdown(c.body)}</div>` : why ? `<div class="body md">${renderMarkdown(why)}</div>` : "";
   const cardAgent = attrs.agent?.requested || state.agent;
   const actions = c.kind === "dig" && c.status !== "streaming"
     ? `<div class="actions"><select class="action agent-pick" aria-label="Model for refresh" title="Choose fallback profile or specific model for Refresh">${agentOptionsHtml(cardAgent, true)}</select><button class="action" data-act="refresh">Refresh</button>${c.body_path ? '<button class="action" data-act="export">Export draft</button>' : ""}</div>`
-    : viewLink ? `<div class="actions"><a class="action" href="${esc(c.pointer)}" target="_blank" rel="noopener noreferrer">Open interactive view</a></div>` : "";
+    : viewLink ? `<div class="actions">${[["Open interactive view", ""], ...(attrs.markdown_pointer ? [["Markdown", ".md"]] : []), ...(attrs.data_pointer ? [["JSON", ".json"]] : [])].map(([label, suffix]) =>
+      `<a class="action" href="${esc(c.pointer + suffix)}" target="_blank" rel="noopener noreferrer">${label}</a>`).join("")}
+      <button class="action" data-act="preview-view" aria-expanded="${state.previews.has(c.card_id)}">Inline preview</button></div>
+      ${state.previews.has(c.card_id) ? `<iframe class="view-frame" data-card-id="${esc(c.card_id)}" title="${esc(c.title)}" src="${esc(c.pointer)}" sandbox="allow-scripts" loading="lazy"></iframe>` : ""}` : "";
   return `<div class="kind">${esc(c.kind)} · ${esc(c.producer || "")} ${badges}</div>
     <h3>${esc(c.question || c.title)}</h3>
     <div class="meta">${esc(placeNames)}${c.window_start ? ` · ${esc(c.window_start)} – ${esc(c.window_end)}` : ""}${c.as_of ? ` · as of ${esc(String(c.as_of).slice(0, 16))}` : ""}${link}</div>
@@ -551,38 +561,78 @@ async function loadSessions() {
 }
 
 async function openSessions() {
+  state.viewsOpen = false;
   state.sessionsOpen = true;
   state.unplacedOpen = false;
   await loadSessions();
   renderStream();
 }
 
+async function loadViews() {
+  const q = state.viewsQuery;
+  const data = await (await fetch(`/api/views?q=${encodeURIComponent(q)}`)).json();
+  if (q === state.viewsQuery) state.views = data.views;
+}
+
 function selectSession(c) {
+  state.viewsOpen = false;
+  state.streamFilter = "all";
   state.sessionsOpen = false;
   if (c.layer && c.layer !== state.layer) setLayer(c.layer);
   if (c.window_start && c.window_end) { setWindow({ start: c.window_start, end: c.window_end }); state.touched = true; }
-  state.digs = [c, ...state.digs.filter((d) => d.card_id !== c.card_id)];
+  if (c.kind === "dig") state.digs = [c, ...state.digs.filter((d) => d.card_id !== c.card_id)];
+  state.pinnedView = c.kind === "view" ? c : null;
   state.pinned = c.card_id; // the chosen session card leads the stream
   const pts = (c.places || []).filter((p) => p.lat != null);
   const hubs = pts.filter((p) => p.level === "hub");
-  const shown = hubs.length ? hubs : pts;
-  state.focus = shown.length ? { ids: shown.map((p) => p.place_id), label: focusLabel(shown.map((p) => p.place_id)), corridor: null } : null;
+  const shown = c.kind === "view" ? pts : hubs.length ? hubs : pts;
+  state.focus = shown.length ? { ids: shown.map((p) => p.place_id), label: focusLabel(shown.map((p) => p.place_id)), corridor: null, keep: c.kind === "view" } : null;
   state.profile = null;
   if (!shown.length) { refresh(); return; }
+  flyToPlaces(shown);
+  drawFocus();
+  renderStream();
+  $("stream").scrollTop = 0;
+}
+
+function flyToPlaces(shown) {
   if (shown.length === 1) {
-    map.flyTo({ center: [shown[0].lon, shown[0].lat], zoom: hubs.length ? 5 : 2, duration: 600 });
+    map.flyTo({ center: [shown[0].lon, shown[0].lat], zoom: ["hub", "subnational"].includes(shown[0].level) ? 5 : 2, duration: 600 });
   } else {
     const lons = shown.map((p) => p.lon), lats = shown.map((p) => p.lat);
     map.fitBounds([[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]], { padding: 60, maxZoom: 6, duration: 600 });
   }
-  $("stream").scrollTop = 0;
 }
+
+window.addEventListener("message", (event) => {
+  if (event.data?.type !== "region-atlas:focus") return;
+  const frame = Array.from(document.querySelectorAll("#stream article:not([hidden]) iframe.view-frame"))
+    .find((frame) => frame.contentWindow === event.source);
+  if (!frame) return;
+  const cardId = frame.dataset.cardId;
+  const view = state.pinnedView?.card_id === cardId ? state.pinnedView : findCard(cardId);
+  if (view?.kind !== "view") return;
+  const { place_id, corridor_id } = event.data;
+  let ids, corridor = null;
+  if (typeof place_id === "string") ids = [place_id];
+  else if (typeof corridor_id === "string" && corridor_id.startsWith("corridor:")) {
+    ids = corridor_id.slice(9).split("~").sort();
+    if (ids.length !== 2 || ids[0] === ids[1]) return;
+    corridor = "corridor:" + ids.join("~");
+  } else return;
+  const pts = ids.map((id) => state.places.find((p) => p.place_id === id));
+  if (pts.some((p) => !p) || (state.pinned === cardId && state.focus?.keep && state.focus.corridor === corridor && state.focus.ids.join("~") === ids.join("~"))) return;
+  setFocus(ids, focusLabel(ids, corridor), corridor, view);
+  flyToPlaces(pts);
+});
 
 // A clicked place keeps every card that names it or a place inside it; a clicked corridor keeps
 // cards naming both ends. The map rings the selection until it is cleared.
-async function setFocus(ids, label, corridor = null) {
-  state.focus = { ids, label, corridor };
-  state.pinned = null;
+async function setFocus(ids, label, corridor = null, pinnedView = null) {
+  state.focus = { ids, label, corridor, keep: Boolean(pinnedView) };
+  state.viewsOpen = false;
+  state.pinnedView = pinnedView;
+  state.pinned = pinnedView?.card_id ?? null;
   state.unplacedOpen = false;
   state.sessionsOpen = false;
   drawFocus();
@@ -724,7 +774,7 @@ $("stream").addEventListener("click", (e) => {
 });
 
 // ---------- stream ----------
-function streamHead(metrics, others) {
+function streamHead(metrics, others, syntheses) {
   const head = $("stream-head");
   const scope = state.focus
     ? `for <b>${esc(state.focus.label)}</b> · <button type="button" class="linkish" id="focus-clear">show all in view</button>`
@@ -733,10 +783,19 @@ function streamHead(metrics, others) {
     `${metrics} metric cards · ${others} other cards ${scope}` +
     (state.unplaced ? ` · <button type="button" class="linkish" id="unplaced-toggle">${state.unplaced} without a place</button>` : "");
   const clear = $("focus-clear");
+  if (others) {
+    head.insertAdjacentHTML("beforeend", `<div class="stream-filters">${[["all", "All"], ["syntheses", `Syntheses (${syntheses})`], ["highlights", `Highlights (${others - syntheses})`]].map(([key, label]) =>
+      `<button type="button" aria-pressed="${state.streamFilter === key}" data-filter="${key}">${label}</button>`).join("")}</div>`);
+    for (const button of head.querySelectorAll("[data-filter]")) button.onclick = () => {
+      state.streamFilter = button.dataset.filter;
+      renderStream();
+    };
+  }
   if (clear) clear.onclick = clearFocus;
   const toggle = $("unplaced-toggle");
   if (toggle) toggle.onclick = async () => {
     state.unplacedOpen = true;
+    state.viewsOpen = false;
     state.sessionsOpen = false;
     await loadUnplaced();
     renderStream();
@@ -755,14 +814,15 @@ function emptyNotice() {
 // A list view (cards without a place, or sessions) with a debounced text filter.
 function listView(head, query, onQuery, cards, onPick) {
   $("stream-head").innerHTML = `<button type="button" class="linkish" id="list-back">← back to cards in view</button> · ${head}`;
-  $("list-back").onclick = () => { state.unplacedOpen = false; state.sessionsOpen = false; renderStream(); };
-  $("stream").innerHTML = `<input type="search" id="list-q" class="search" placeholder="Filter by text" value="${esc(query)}">`;
+  $("list-back").onclick = () => { state.viewsOpen = state.unplacedOpen = state.sessionsOpen = false; renderStream(); };
+  $("stream").insertAdjacentHTML("beforeend", `<input type="search" id="list-q" class="search" placeholder="Filter by text" value="${esc(query)}">`);
   let timer;
   $("list-q").oninput = (e) => {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       await onQuery(e.target.value);
       const box = $("list-q");
+      if (!box) return;
       box.focus();
       box.setSelectionRange(box.value.length, box.value.length);
     }, 250);
@@ -783,15 +843,22 @@ function listView(head, query, onQuery, cards, onPick) {
 
 function renderUnplaced() {
   listView(`${state.unplacedMatches} of ${state.unplaced} ${esc(state.layer)} cards without a place, ${esc(state.start)} – ${esc(state.end)}`,
-    state.unplacedQuery, async (q) => { state.unplacedQuery = q; await loadUnplaced(); renderUnplaced(); }, state.unplacedCards || [], null);
+    state.unplacedQuery, async (q) => { state.unplacedQuery = q; await loadUnplaced(); renderStream(); }, state.unplacedCards || [], null);
 }
 
 function renderSessions() {
   listView(`${state.sessions.length} dig sessions, newest first; pick one to open it on the map`,
-    state.sessionsQuery, async (q) => { state.sessionsQuery = q; await loadSessions(); renderSessions(); }, state.sessions, selectSession);
+    state.sessionsQuery, async (q) => { state.sessionsQuery = q; await loadSessions(); renderStream(); }, state.sessions, selectSession);
 }
 
 function sessionHtml(c) {
+  if (c.kind === "view") {
+    const a = c.attrs;
+    const badges = [a.markdown_pointer && "md", a.data_pointer && "json"].filter(Boolean)
+      .map((label) => `<span class="badge">${label}</span>`).join(" ");
+    return `<div class="kind">${esc(a.slug)} ${c.visibility === "private" ? '<span class="badge private">private</span>' : ""} ${badges}</div>
+      <h3>${esc(c.title)}</h3><div class="meta">${esc(c.places.map((p) => p.name).join(" · "))}</div><p>${esc(a.summary)}</p>`;
+  }
   const badges = [
     `<span class="badge">${esc(c.status || "done")}</span>`,
     c.visibility === "private" ? '<span class="badge private">private</span>' : "",
@@ -803,25 +870,46 @@ function sessionHtml(c) {
 }
 
 function renderStream() {
+  const stream = $("stream");
+  const live = new Map();
+  // Disconnecting an iframe (even briefly) destroys its browsing context.
+  for (const el of Array.from(stream.children)) {
+    const id = el.querySelector("iframe.view-frame")?.dataset.cardId;
+    if (id && state.previews.has(id)) {
+      live.set(id, el);
+      el.hidden = state.viewsOpen || state.sessionsOpen || state.unplacedOpen;
+    } else el.remove();
+  }
+  if (state.viewsOpen) return listView(`${state.views.length} views`, state.viewsQuery,
+    async (q) => { state.viewsQuery = q; await loadViews(); renderStream(); }, state.views, selectSession);
   if (state.sessionsOpen) return renderSessions();
   if (state.unplacedOpen) return renderUnplaced();
-  const all = [...state.digs, ...state.cards.filter((c) => !state.digs.some((d) => d.card_id === c.card_id))].filter(inFocus);
+  const selected = state.pinnedView && state.pinnedView.card_id === state.pinned ? [state.pinnedView, ...state.digs] : state.digs;
+  const all = [...selected, ...state.cards.filter((c) => !selected.some((d) => d.card_id === c.card_id))]
+    .filter((c) => c.card_id === state.pinned || inFocus(c));
   const metrics = all.filter((c) => c.kind === "metric").length;
-  streamHead(metrics, all.length - metrics);
-  const rank = (c) => (c.card_id === state.pinned ? -1 : c.kind === "metric" ? 0 : 1);
+  const synthesis = (c) => ["view", "dig"].includes(c.kind);
+  streamHead(metrics, all.length - metrics, all.filter(synthesis).length);
+  const rank = (c) => c.card_id === state.pinned ? -1 : c.kind === "metric" ? 0 : synthesis(c) ? 1 : ["instrument", "market"].includes(c.kind) ? 2 : 3;
   all.sort((a, b) => rank(a) - rank(b));
-  if (state.profile && state.focus) all.unshift({ card_id: "profile", kind: "profile", data: state.profile.data });
+  if (state.profile && state.focus) all.splice(all[0]?.card_id === state.pinned ? 1 : 0, 0, { card_id: "profile", kind: "profile", data: state.profile.data });
   if (!all.length) {
-    $("stream").innerHTML = emptyNotice();
+    for (const el of live.values()) el.hidden = true;
+    stream.insertAdjacentHTML("beforeend", emptyNotice());
     const use = $("use-layer-window");
     if (use) use.onclick = () => { setWindow(state.windows[state.layer]); state.touched = false; refresh(); };
     return;
   }
-  $("stream").innerHTML = "";
+  let order = 0;
   for (const c of all) {
-    const el = document.createElement("article");
+    if (!["profile", "metric"].includes(c.kind) && state.streamFilter !== "all" &&
+        synthesis(c) !== (state.streamFilter === "syntheses")) continue;
+    const existing = live.get(c.card_id);
+    const el = existing || document.createElement("article");
+    el.hidden = false;
+    if (!stream.moveBefore) el.style.order = order++;
     el.className = "card" + (c.status === "streaming" ? " streaming" : "") + (c.kind === "profile" ? " profile" : "");
-    el.innerHTML = c.kind === "profile" ? profileHtml(c.data) : cardHtml(c);
+    if (!existing) el.innerHTML = c.kind === "profile" ? profileHtml(c.data) : cardHtml(c);
     if (c.kind !== "profile") {
       el.onmouseenter = () => highlight(c);
       el.onmouseleave = () => highlight(null);
@@ -832,9 +920,17 @@ function renderStream() {
       if (act === "refresh") dig(c.trigger || triggerFromCard(c), { refresh: c.card_id, agent: picked });
       else if (act === "resume") dig(c.trigger || triggerFromCard(c), { resume: c.card_id, agent: picked });
       else if (act === "export") exportCard(c);
+      else if (act === "preview-view") {
+        if (!state.previews.delete(c.card_id)) state.previews.add(c.card_id);
+        el.innerHTML = cardHtml(c);
+      }
     };
-    $("stream").appendChild(el);
+    if (existing) {
+      live.delete(c.card_id);
+      if (stream.moveBefore && el !== stream.lastElementChild) stream.moveBefore(el, null);
+    } else stream.appendChild(el);
   }
+  for (const el of live.values()) el.hidden = true;
 }
 
 function highlight(card) {

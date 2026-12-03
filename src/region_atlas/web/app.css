@@ -38,13 +38,17 @@ body { display: flex; flex-direction: column; }
   font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
   padding: 3px 6px; background: var(--panel); max-width: 220px;
 }
-button.ghost, button.action {
+button.ghost, .action {
   font: inherit; border: 1px solid var(--line); background: var(--panel); border-radius: 6px;
   padding: 4px 10px; cursor: pointer; color: var(--ink);
 }
 button.ghost[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
-button.action { border-color: var(--accent); color: var(--accent); }
-button.action:disabled { opacity: 0.5; cursor: default; }
+.action {
+  border-color: var(--accent); color: var(--accent);
+  text-decoration: none; display: inline-flex; align-items: center;
+}
+.action[aria-expanded="true"] { background: var(--accent-soft); }
+.action:disabled { opacity: 0.5; cursor: default; }
 
 .panes { flex: 1; display: flex; min-height: 0; }
 .map-pane { flex: 1; position: relative; min-width: 0; }
@@ -212,3 +216,16 @@ ol.ranks .prev { color: var(--muted); font-size: 11.5px; text-align: right; }
 select.agent-pick { max-width: 195px; text-overflow: ellipsis; cursor: pointer; }
 .popup .field { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: 12px; }
 .popup .field select { flex: 1; min-width: 0; font-size: 12px; }
+
+.stream-filters { display: flex; gap: .4rem; margin-top: .4rem; }
+.stream-filters button {
+  border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+  font: inherit; font-size: 11.5px; cursor: pointer; border-radius: 999px; padding: 2px 9px;
+}
+.stream-filters button[aria-pressed="true"] {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 600;
+}
+.view-frame {
+  display: block; box-sizing: border-box; width: 100%; height: 22rem; margin-top: .6rem;
+  border: 1px solid var(--line); border-radius: 6px;
+}
