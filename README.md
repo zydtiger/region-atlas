@@ -1,10 +1,22 @@
 # region-atlas
 
+[![Release](https://img.shields.io/github/v/release/zydtiger/region-atlas)](https://github.com/zydtiger/region-atlas/releases)
+[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
+[![DuckDB](https://img.shields.io/badge/DuckDB-2.0%2B-FFF000?logo=duckdb&logoColor=000)](https://duckdb.org/)
+[![Nix Flake](https://img.shields.io/badge/nix-flake-5277C3?logo=nixos&logoColor=white)](flake.nix)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 A local, map-centric monitor of regional activity in AI, biotech, and medical research. Research
 output, grants, capital, talent, policy, and opinion land on one `place × topic × period`
 cube; the map is the query and the card stream is the answer. Clicking a place, an arc, or a
 boxed region starts a local agent session that fetches what the data lacks and stores the
 answer as a card with checked evidence.
+
+![Hub-level research profile and institution map](docs/assets/research-hub.webp)
+
+| Verbatim-checked dig cards & staleness | Cross-hub talent mobility corridors | US–China policy & export-control stages |
+| --- | --- | --- |
+| ![Verified dig card and model selector](docs/assets/dig-card.webp) | ![Talent mobility corridors](docs/assets/talent-corridors.webp) | ![US-China policy corridor](docs/assets/policy-corridor.webp) |
 
 ## Setup
 
