@@ -727,7 +727,8 @@ function eventsList(key, data) {
   if (!data.events.length) return `<div class="meta">No events.</div>`;
   const rows = data.events.map((e) => {
     const title = e.source_url ? `<a href="${esc(e.source_url)}" target="_blank" rel="noopener noreferrer">${esc(e.title)}</a>` : esc(e.title);
-    const value = [e.value_usd != null ? "$" + fmt(e.value_usd) : "", e.weight !== 1 ? `share ${e.weight}` : ""].filter(Boolean).join(" · ");
+    const amount = e.value_usd != null ? "$" + fmt(e.value_usd) : (e.value != null && e.currency ? `${fmt(e.value)} ${e.currency}` : "");
+    const value = [amount, e.weight !== 1 ? `share ${e.weight}` : ""].filter(Boolean).join(" · ");
     return `<li><span class="date">${esc(e.time_precision === "year" ? e.date.slice(0, 4) : e.date)}</span><span class="title">${title}</span><span class="val">${esc(value)}</span></li>`;
   }).join("");
   const more = data.events.length < data.total ? `<button type="button" class="linkish" data-drill-more="${esc(key)}">Show more (${data.total - data.events.length} left)</button>` : "";

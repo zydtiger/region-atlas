@@ -572,6 +572,10 @@ def _corridor_cards(
         return []
     labels = metric_labels(con)
     label = labels.get(metric_id) or metric_id.replace("_", " ")
+    unit_row = con.execute(
+        "SELECT unit FROM metric_def WHERE metric_id = ?", [metric_id]
+    ).fetchone()
+    unit = unit_row[0] if unit_row else ""
     out = []
     corridor_ids = [target] if target else _corridor_ids(con, metric_id)
     series = _metric_series(con, metric_id, corridor_ids, view, counting="whole")
@@ -595,6 +599,7 @@ def _corridor_cards(
                 "layer": view.layer,
                 "title": f"{by_id[a]['name']} ↔ {by_id[b]['name']} · {label}",
                 "metric": metric_id,
+                "unit": unit,
                 "corridor_id": scope,
                 "value": 0.0,
                 "previous": previous.get(scope),
@@ -876,7 +881,12 @@ PROFILE_GROUPS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
     "capital": [("Issuers", "org", ("issuer",)), ("People", "person", ("executive", "director"))],
     "talent": [("People who moved", "person", ("subject",))],
     "policy": [("Issuers", "org", ("issuer",)), ("Listed entities", "org", ("subject",))],
+    "opinion": [],
 }
+DEFAULT_PROFILE_GROUPS: list[tuple[str, str, tuple[str, ...] | None]] = [
+    ("Organizations", "org", None),
+    ("People", "person", None),
+]
 PROFILE_ROWS = 8
 
 
@@ -972,8 +982,8 @@ def events(
         con,
         f"""{with_sql}
         SELECT e.event_id, e.event_type, coalesce(e.title, e.event_type) AS title,
-               e.occurred_at::VARCHAR AS date, e.time_precision, e.value_usd, e.source,
-               e.source_url, round(s.weight, 3) AS weight
+               e.occurred_at::VARCHAR AS date, e.time_precision, e.value, e.currency,
+               e.value_usd, e.source, e.source_url, round(s.weight, 3) AS weight
         FROM scoped s JOIN event e USING (event_id)
         ORDER BY e.occurred_at DESC, e.event_id LIMIT ? OFFSET ?
         """,
@@ -997,15 +1007,21 @@ def profile(con: duckdb.DuckDBPyConnection, view: View, place_id: str) -> dict[s
     with_sql, params = _scoped_sql(con, view, Scope(place=place_id), prev.start, view.end)
     usd = view.layer == "capital"
     groups = []
-    for label, entity_type, roles in PROFILE_GROUPS.get(view.layer, []):
+    custom_layer = view.layer not in PROFILE_GROUPS
+    spec_groups: list[tuple[str, str, tuple[str, ...] | None]] = (
+        list(PROFILE_GROUPS[view.layer]) if not custom_layer else DEFAULT_PROFILE_GROUPS
+    )
+    for label, entity_type, roles in spec_groups:
         # An event's share is split evenly among its entities of the group (fractional works).
+        role_clause = "AND list_contains(?, ee.role)" if roles is not None else ""
+        role_params: list[Any] = [list(roles)] if roles is not None else []
         rows = _rows(
             con,
             f"""{with_sql},
             members AS (
                 SELECT ee.event_id, ee.entity_id FROM event_entity ee
                 JOIN entity x ON x.entity_id = ee.entity_id
-                WHERE x.entity_type = ? AND list_contains(?, ee.role)
+                WHERE x.entity_type = ? {role_clause}
                 GROUP BY ALL
             ),
             shares AS (
@@ -1023,8 +1039,10 @@ def profile(con: duckdb.DuckDBPyConnection, view: View, place_id: str) -> dict[s
             ORDER BY {"usd DESC NULLS LAST" if usd else "score DESC"}, sh.entity_id
             LIMIT ?
             """,
-            [*params, entity_type, list(roles), view.start, PROFILE_ROWS],
+            [*params, entity_type, *role_params, view.start, PROFILE_ROWS],
         )
+        if custom_layer and not rows:
+            continue
         groups.append({"label": label, "rows": [_rounded(r) for r in rows]})
     topics = _rows(
         con,
