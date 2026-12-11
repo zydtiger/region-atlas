@@ -1,0 +1,41 @@
+# Layers of the seed `ai-bio` pack. `window_days` is the default window length, sized to how
+# often the layer's events occur; `place_metrics` size the map bubbles (the first one) and fill
+# the metric cards; `corridor_metric` draws the arcs; `order` sorts the layer tabs.
+
+[layers.research]
+label = "Research"
+color = "#1f6feb"
+window_days = 56
+place_metrics = ["papers", "grants"]
+order = 0
+
+[layers.capital]
+label = "Capital"
+color = "#b5651d"
+window_days = 56
+place_metrics = ["round_usd", "rounds", "fund_usd"]
+corridor_metric = "capital_flow"
+order = 1
+
+[layers.talent]
+label = "Talent"
+color = "#2e8b57"
+window_days = 3653
+place_metrics = []
+corridor_metric = "talent_flow"
+order = 2
+
+[layers.policy]
+label = "Policy"
+color = "#8e44ad"
+window_days = 1096
+place_metrics = []
+corridor_metric = "policy_actions"
+order = 3
+
+[layers.opinion]
+label = "Opinion"
+color = "#c0392b"
+window_days = 56
+place_metrics = []
+order = 4

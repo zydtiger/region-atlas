@@ -3,8 +3,10 @@
 const LAYER_COLORS = {
   research: "#1f6feb", capital: "#b5651d", talent: "#2e8b57", policy: "#8e44ad", opinion: "#c0392b",
 };
+const DEFAULT_LAYER_COLOR = "#4b5563";
 const state = {
   layer: "research", topic: "topic:*", bloc: "", start: null, end: null, places: [], cards: [], digs: [],
+  layerDefs: {}, metricLabels: {},
   windows: {}, touched: false, unplaced: 0, unplacedOpen: false, unplacedQuery: "",
   sessionsOpen: false, sessionsQuery: "", sessions: [],
   viewsOpen: false, viewsQuery: "", views: [], previews: new Set(), streamFilter: "all",
@@ -18,6 +20,10 @@ const state = {
 };
 const FOCUS_COLOR = "#0b57d0";
 const METRIC_LABELS = { papers: "papers", round_usd: "USD raised in company rounds (funds and vehicles excluded)" };
+const layerDef = (l) => state.layerDefs[l] || {};
+const layerColor = (l) => layerDef(l).color || LAYER_COLORS[l] || DEFAULT_LAYER_COLOR;
+const layerLabel = (l) => layerDef(l).label || l;
+const metricLabel = (m) => state.metricLabels[m] || METRIC_LABELS[m] || String(m || "").replaceAll("_", " ");
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 // Circle radius and arc width scale with the value relative to the largest one in the view.
@@ -130,6 +136,8 @@ function agentOptionsHtml(selected, compact = false) {
 async function boot(saved) {
   const meta = await (await fetch("/api/meta")).json();
   state.places = meta.places;
+  state.layerDefs = meta.layer_defs || {};
+  state.metricLabels = { ...METRIC_LABELS, ...(meta.metric_labels || {}) };
   state.windows = meta.layer_windows;
   state.vault = meta.vault;
   if (meta.agents?.options?.length) {
@@ -145,7 +153,7 @@ async function boot(saved) {
   $("vault").title = meta.vault ? "Dig sessions can read your notes (read-only)." : "serve was started without --vault: dig sessions cannot read your notes.";
   $("bloc").innerHTML = `<option value="">none</option>` + meta.blocs.map((b) => `<option value="${esc(b.place_id)}">${esc(b.name)}</option>`).join("");
   $("bloc").onchange = () => { state.bloc = $("bloc").value; refresh(); };
-  $("layers").innerHTML = meta.layers.map((l) => `<button type="button" data-layer="${l}">${l}</button>`).join("");
+  $("layers").innerHTML = meta.layers.map((l) => `<button type="button" data-layer="${esc(l)}" style="--layer-color:${esc(layerColor(l))}">${esc(layerLabel(l))}</button>`).join("");
   $("layers").onclick = (e) => {
     const l = e.target.dataset.layer;
     if (!l) return;
@@ -183,7 +191,8 @@ async function boot(saved) {
     renderStream();
   };
   // Restore the view from the URL: layer, topic, bloc, window, focus.
-  setLayer(meta.layers.includes(saved.layer) ? saved.layer : state.layer);
+  const defaultLayer = meta.layers.includes(state.layer) ? state.layer : (meta.layers[0] || state.layer);
+  setLayer(meta.layers.includes(saved.layer) ? saved.layer : defaultLayer);
   if (meta.topics.some((t) => t.topic_id === saved.topic)) state.topic = $("topic").value = saved.topic;
   if (meta.blocs.some((b) => b.place_id === saved.bloc)) state.bloc = $("bloc").value = saved.bloc;
   if (saved.start && saved.end) { setWindow({ start: saved.start, end: saved.end }); state.touched = true; }
@@ -269,7 +278,7 @@ async function refresh() {
   if (token !== refreshToken) return;
   state.offline = false;
   $("stream-head").classList.remove("loading");
-  const color = LAYER_COLORS[state.layer];
+  const color = layerColor(state.layer);
   const maxPlace = Math.max(0, ...mapData.places.map((p) => p.value));
   const maxArc = Math.max(0, ...mapData.corridors.map((c) => c.value));
   map.getSource("places").setData(fc(mapData.places.map((p) => point(p, { color, r: maxPlace ? Math.sqrt(p.value / maxPlace) : 0 }))));
@@ -310,7 +319,7 @@ function niceRefs(max, n) {
 function legend(mapData, maxPlace, maxArc) {
   const metric = mapData.places[0]?.metric;
   const blocName = state.bloc ? $("bloc").selectedOptions[0].text : "";
-  const color = LAYER_COLORS[state.layer];
+  const color = layerColor(state.layer);
   const circles = metric ? niceRefs(maxPlace, 3) : [];
   const size = 2 * R_MAX + 4;
   const circleKey = circles.length ? `<div class="key"><svg width="${size}" height="${size}" aria-hidden="true">${circles.map((v) => {
@@ -319,9 +328,9 @@ function legend(mapData, maxPlace, maxArc) {
   }).join("")}</svg><div>${circles.map((v) => `<div>${fmt(v)}</div>`).join("")}</div></div>` : "";
   const arcs = mapData.corridors.length ? niceRefs(maxArc, 2) : [];
   const arcKey = arcs.length ? `<div class="key arcs">${arcs.map((v) => `<span><svg width="36" height="10" aria-hidden="true"><line x1="2" x2="34" y1="5" y2="5" stroke="${color}" stroke-opacity="0.6" stroke-linecap="round" stroke-width="${ARC_MIN + (ARC_MAX - ARC_MIN) * v / maxArc}"/></svg>${fmt(v)}</span>`).join("")}</div>` : "";
-  $("legend").innerHTML = `<b>${esc(state.layer)}</b> · ${esc(mapData.level)} level<br>` +
-    (metric ? `circle area: ${esc(METRIC_LABELS[metric] || metric)} in window${circleKey}` : "") +
-    (mapData.corridors.length ? `arcs: ${mapData.corridors.length} corridors, width by ${esc(mapData.corridors[0].metric.replace("_", " "))}${arcKey}` : "") +
+  $("legend").innerHTML = `<b>${esc(layerLabel(state.layer))}</b> · ${esc(mapData.level)} level<br>` +
+    (metric ? `circle area: ${esc(metricLabel(metric))} in window${circleKey}` : "") +
+    (mapData.corridors.length ? `arcs: ${mapData.corridors.length} corridors, width by ${esc(metricLabel(mapData.corridors[0].metric))}${arcKey}` : "") +
     (blocName ? `dark ring: ${mapData.places.filter((p) => p.in_bloc).length} members of ${esc(blocName)} at this level<br>` : "") +
     (state.focus ? `<span style="color:${FOCUS_COLOR}">blue ring: selected</span><br>` : "") +
     (mapData.institutions.length ? `grey points: ${mapData.institutions.length} institutions` : "");
@@ -382,7 +391,7 @@ function sparkline(series, drillKey) {
     const hit = drillKey ? `<rect class="hit" x="${(x(i) - Math.max(3, (w - 8) / n / 2)).toFixed(1)}" y="0" width="${Math.max(6, (w - 8) / n).toFixed(1)}" height="${h}" fill="transparent" data-period="${esc(p.period)}" data-grain="${esc(grain)}" data-drill="${esc(drillKey)}">${tip}</rect>` : `<g>${tip}</g>`;
     return dot + hit;
   }).join("");
-  return `<div class="spark-wrap"><svg class="spark" viewBox="0 0 ${w} ${h}" style="color:${LAYER_COLORS[state.layer]}" role="img" aria-label="${GRAIN_NAMES[grain]} series">${gaps}<path d="${line}" fill="none" stroke="currentColor" stroke-width="1.6"/>${dots}</svg>
+  return `<div class="spark-wrap"><svg class="spark" viewBox="0 0 ${w} ${h}" style="color:${layerColor(state.layer)}" role="img" aria-label="${GRAIN_NAMES[grain]} series">${gaps}<path d="${line}" fill="none" stroke="currentColor" stroke-width="1.6"/>${dots}</svg>
     <div class="axis"><span>${esc(periodLabel(series[0].period, grain))}</span><span>${esc(GRAIN_NAMES[grain])}</span><span>${esc(periodLabel(series[n - 1].period, grain))}</span></div></div>`;
 }
 
@@ -804,10 +813,11 @@ function streamHead(metrics, others, syntheses) {
 
 function emptyNotice() {
   const w = state.windows[state.layer] || {};
-  const range = w.first ? `${state.layer} data runs from ${w.first} to ${w.last}.` : `No ${state.layer} data is ingested yet.`;
+  const label = layerLabel(state.layer);
+  const range = w.first ? `${label} data runs from ${w.first} to ${w.last}.` : `No ${label} data is ingested yet.`;
   const offer = w.first && (state.start !== w.start || state.end !== w.end)
     ? ` <button type="button" class="action" id="use-layer-window">Show ${esc(w.start)} – ${esc(w.end)}</button>` : "";
-  return `<div class="empty">Nothing on ${esc(state.layer)} ${state.focus ? `for ${esc(state.focus.label)}` : "in view"} between ${esc(state.start)} and ${esc(state.end)}. ${esc(range)}${offer}
+  return `<div class="empty">Nothing on ${esc(label)} ${state.focus ? `for ${esc(state.focus.label)}` : "in view"} between ${esc(state.start)} and ${esc(state.end)}. ${esc(range)}${offer}
     <div class="meta">Click a place or an arc to dig.</div></div>`;
 }
 
@@ -842,7 +852,7 @@ function listView(head, query, onQuery, cards, onPick) {
 }
 
 function renderUnplaced() {
-  listView(`${state.unplacedMatches} of ${state.unplaced} ${esc(state.layer)} cards without a place, ${esc(state.start)} – ${esc(state.end)}`,
+  listView(`${state.unplacedMatches} of ${state.unplaced} ${esc(layerLabel(state.layer))} cards without a place, ${esc(state.start)} – ${esc(state.end)}`,
     state.unplacedQuery, async (q) => { state.unplacedQuery = q; await loadUnplaced(); renderStream(); }, state.unplacedCards || [], null);
 }
 
@@ -865,7 +875,7 @@ function sessionHtml(c) {
     c.staleness > 0 ? `<span class="badge stale">${c.staleness} new events since</span>` : "",
   ].join("");
   const places = (c.places || []).map((p) => p.name).join(" · ") || "no place";
-  return `<div class="kind">${esc(c.layer || "any layer")} ${badges}</div><h3>${esc(c.question || c.title)}</h3>
+  return `<div class="kind">${esc(c.layer ? layerLabel(c.layer) : "any layer")} ${badges}</div><h3>${esc(c.question || c.title)}</h3>
     <div class="meta">${esc(places)}${c.window_start ? ` · ${esc(c.window_start)} – ${esc(c.window_end)}` : ""} · as of ${esc(String(c.as_of).slice(0, 16))}</div>`;
 }
 
@@ -888,7 +898,7 @@ function renderStream() {
   const all = [...selected, ...state.cards.filter((c) => !selected.some((d) => d.card_id === c.card_id))]
     .filter((c) => c.card_id === state.pinned || inFocus(c));
   const metrics = all.filter((c) => c.kind === "metric").length;
-  const synthesis = (c) => ["view", "dig"].includes(c.kind);
+  const synthesis = (c) => ["view", "dig", "note"].includes(c.kind);
   streamHead(metrics, all.length - metrics, all.filter(synthesis).length);
   const rank = (c) => c.card_id === state.pinned ? -1 : c.kind === "metric" ? 0 : synthesis(c) ? 1 : ["instrument", "market"].includes(c.kind) ? 2 : 3;
   all.sort((a, b) => rank(a) - rank(b));
@@ -957,7 +967,7 @@ function digForm(title, meta, trigger) {
   const id = "q" + Math.random().toString(36).slice(2);
   const novault = state.vault ? "" : `<div class="meta warn">No notes vault attached: answers use the store and public sources only.</div>`;
   const html = `<div class="popup"><h4>${esc(title)}</h4><div class="meta">${esc(meta)}</div>${novault}
-    <textarea id="${id}" rows="3" placeholder="Question (optional): what is happening here on the ${esc(state.layer)} layer?"></textarea>
+    <textarea id="${id}" rows="3" placeholder="Question (optional): what is happening here on the ${esc(layerLabel(state.layer))} layer?"></textarea>
     <label class="field">Model <select id="${id}-agent">${agentOptionsHtml(state.agent, true)}</select></label>
     <div class="actions"><button class="action" id="${id}-go">Dig</button></div></div>`;
   return { html, bind: (popup) => {
@@ -975,7 +985,7 @@ function baseTrigger(extra) {
 }
 
 function placePopup(p, lngLat) {
-  const f = digForm(p.name, `${p.level} · ${state.layer}: ${fmt(Number(p.value))} in window`, baseTrigger({ places: [p.place_id] }));
+  const f = digForm(p.name, `${p.level} · ${layerLabel(state.layer)}: ${fmt(Number(p.value))} in window`, baseTrigger({ places: [p.place_id] }));
   const popup = new maplibregl.Popup({ maxWidth: "280px" }).setLngLat(lngLat).setHTML(f.html).addTo(map);
   f.bind(popup);
   setFocus([p.place_id], p.name);

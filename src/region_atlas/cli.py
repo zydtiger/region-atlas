@@ -14,6 +14,7 @@ import typer
 
 from region_atlas import api, dig
 from region_atlas import metrics as metric_build
+from region_atlas import pack as pack_mod
 from region_atlas.ingest import digest, formd, grants, markets, openalex, policy, talent
 from region_atlas.store import WorkspaceError, connect, data_dir, init_workspace, load_env
 
@@ -33,6 +34,9 @@ app.add_typer(view_app, name="view")
 
 Since = Annotated[str, typer.Option("--since", help="First day, YYYY-MM-DD.")]
 Until = Annotated[str, typer.Option("--until", help="Last day, YYYY-MM-DD.")]
+PackOpt = Annotated[
+    str | None, typer.Option("--pack", help="Domain pack ID (default: configured default_pack).")
+]
 NEEDS_ENV = {"ingest", "refresh"}
 
 
@@ -81,6 +85,56 @@ def init(ctx: typer.Context) -> None:
     emit(ctx, {"workspace": str(obj.workspace), "counts": counts}, "\n".join(lines))
 
 
+@app.command("index")
+def index_cmd(ctx: typer.Context) -> None:
+    """Rebuild store.duckdb from self-contained pack files and configured vault overlays."""
+    obj: Context = ctx.obj
+    try:
+        counts = pack_mod.rebuild_index(obj.workspace)
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    lines = [f"index rebuilt: {obj.workspace}"] + [f"  {k}: {v}" for k, v in counts.items()]
+    emit(ctx, counts, "\n".join(lines))
+
+
+@app.command("migrate")
+def migrate_cmd(
+    ctx: typer.Context,
+    target: Annotated[
+        Path | None,
+        typer.Option(
+            "--target", help="Target packs root directory (defaults to configured packs_dir)."
+        ),
+    ] = None,
+    prune_legacy: Annotated[
+        bool,
+        typer.Option(
+            "--prune-legacy",
+            help="Remove legacy workspace cards/, views/, and opinion/ after parity verification.",
+        ),
+    ] = False,
+) -> None:
+    """Migrate a legacy workspace into self-contained pack files and verify parity."""
+    obj: Context = ctx.obj
+    try:
+        report = pack_mod.migrate_workspace(
+            obj.workspace,
+            target_packs_root=target.expanduser() if target else None,
+            prune_legacy=prune_legacy,
+        )
+    except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
+        fail(str(exc))
+    lines = [f"migrated: {obj.workspace}"] + [f"  {k}: {v}" for k, v in report.items()]
+    emit(ctx, report, "\n".join(lines))
+
+
+def _dump_pack(
+    workspace: Path, con: duckdb.DuckDBPyConnection, pack_name: str | None
+) -> dict[str, int]:
+    _, pack_dir = pack_mod.resolve_pack_dir(workspace, pack_name)
+    return pack_mod.dump_pack_events(con, pack_dir)
+
+
 def _window(since: str, until: str) -> tuple[date, date]:
     try:
         start, end = date.fromisoformat(since), date.fromisoformat(until)
@@ -108,94 +162,115 @@ def ingest_openalex(
             "--refresh-institutions", help="Re-fetch OpenAlex institution-to-hub mappings."
         ),
     ] = False,
+    pack: PackOpt = None,
 ) -> None:
     """Works published by institutions in the seed hubs."""
     start, end = _window(since, until)
     with connect(ctx.obj.workspace) as con:
-        _receipt(
-            ctx,
-            openalex.ingest_works(
-                con, start, end, hub_ids=hub, force_institutions=refresh_institutions
-            ),
+        receipt = openalex.ingest_works(
+            con, start, end, hub_ids=hub, force_institutions=refresh_institutions
         )
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("nih")
-def ingest_nih(ctx: typer.Context, since: Since, until: Until) -> None:
+def ingest_nih(ctx: typer.Context, since: Since, until: Until, pack: PackOpt = None) -> None:
     """NIH RePORTER awards by award notice date."""
     start, end = _window(since, until)
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, grants.ingest_nih(con, start, end))
+        receipt = grants.ingest_nih(con, start, end)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("nsf")
-def ingest_nsf(ctx: typer.Context, since: Since, until: Until) -> None:
+def ingest_nsf(ctx: typer.Context, since: Since, until: Until, pack: PackOpt = None) -> None:
     """NSF awards by award date."""
     start, end = _window(since, until)
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, grants.ingest_nsf(con, start, end))
+        receipt = grants.ingest_nsf(con, start, end)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("form-d")
-def ingest_form_d(ctx: typer.Context, since: Since, until: Until) -> None:
+def ingest_form_d(ctx: typer.Context, since: Since, until: Until, pack: PackOpt = None) -> None:
     """SEC Form D filings by issuers in the seed hubs (set SEC_USER_AGENT to enrich)."""
     start, end = _window(since, until)
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, formd.ingest_form_d(con, start, end))
+        receipt = formd.ingest_form_d(con, start, end)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("federal-register")
 def ingest_federal_register(
     ctx: typer.Context,
     until: Annotated[str | None, typer.Option("--until", help="Last day; default today.")] = None,
+    pack: PackOpt = None,
 ) -> None:
     """Watched Federal Register rules, one instrument per RIN, from each watch's start date."""
     end = date.fromisoformat(until) if until else date.today()
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, policy.ingest_federal_register(con, end))
+        receipt = policy.ingest_federal_register(con, end)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("eur-lex")
-def ingest_eur_lex(ctx: typer.Context) -> None:
+def ingest_eur_lex(ctx: typer.Context, pack: PackOpt = None) -> None:
     """Stage dates of the watched EU acts and their proposals."""
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, policy.ingest_eur_lex(con))
+        receipt = policy.ingest_eur_lex(con)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("csl")
-def ingest_csl(ctx: typer.Context) -> None:
+def ingest_csl(ctx: typer.Context, pack: PackOpt = None) -> None:
     """Entity List additions whose address lies in a seed hub."""
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, policy.ingest_csl(con))
+        receipt = policy.ingest_csl(con)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("polymarket")
-def ingest_polymarket(ctx: typer.Context) -> None:
+def ingest_polymarket(ctx: typer.Context, pack: PackOpt = None) -> None:
     """Daily prices of the watched prediction-market contracts."""
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, markets.ingest_polymarket(con))
+        receipt = markets.ingest_polymarket(con)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("talent")
 def ingest_talent(
     ctx: typer.Context,
     max_authors: Annotated[int, typer.Option("--max-authors")] = 3000,
+    pack: PackOpt = None,
 ) -> None:
     """Affiliation histories of the most active hub authors, and the moves they imply."""
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, talent.ingest_talent(con, max_authors))
+        receipt = talent.ingest_talent(con, max_authors)
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @ingest_app.command("digest")
 def ingest_digest(
     ctx: typer.Context,
     runs_dir: Annotated[Path, typer.Option("--runs-dir", help="research-digest runs directory.")],
+    pack: PackOpt = None,
 ) -> None:
     """Scan research-digest runs; each run is imported once."""
     if not runs_dir.is_dir():
         fail(f"not a directory: {runs_dir}")
     with connect(ctx.obj.workspace) as con:
-        _receipt(ctx, digest.scan(con, runs_dir.expanduser()))
+        receipt = digest.scan(con, runs_dir.expanduser())
+        _dump_pack(ctx.obj.workspace, con, pack)
+        _receipt(ctx, receipt)
 
 
 @metrics_app.command("build")
@@ -251,6 +326,7 @@ def refresh(
         Path | None, typer.Option("--digest-runs", help="research-digest runs directory to scan.")
     ] = None,
     max_authors: Annotated[int, typer.Option("--max-authors")] = 3000,
+    pack: PackOpt = None,
 ) -> None:
     """Run every ingest job over a trailing window, then rebuild metrics.
 
@@ -287,6 +363,7 @@ def refresh(
             except Exception as exc:  # one source must not stop the others
                 results[name] = {"error": f"{type(exc).__name__}: {exc}"}
                 failed = True
+        _dump_pack(ctx.obj.workspace, con, pack)
         results["metrics"] = metric_build.build(con)
     summary = {"window": [str(start), str(end)], "jobs": results}
     lines = [
@@ -340,6 +417,7 @@ def card_emit(
         Path | None,
         typer.Option("--vault", help="Vault root allowed for private note evidence."),
     ] = None,
+    pack: PackOpt = None,
 ) -> None:
     """Validate places, verify evidence quotations, and store a card."""
     try:
@@ -350,7 +428,9 @@ def card_emit(
         if vault is not None and not vault.expanduser().is_dir():
             fail(f"not a directory: {vault}")
         broker = dig.Broker(ctx.obj.workspace, vault=vault.expanduser() if vault else None)
-        report = dig.emit_card_cli(broker, payload, session_id=session, supersedes=supersedes)
+        report = dig.emit_card_cli(
+            broker, payload, session_id=session, supersedes=supersedes, pack=pack
+        )
     except (OSError, json.JSONDecodeError, WorkspaceError, ValueError, duckdb.Error) as exc:
         fail(str(exc))
     verified = sum(1 for e in report["evidence"] if e["verified"])
@@ -421,8 +501,9 @@ def view_register(
     private: Annotated[
         bool, typer.Option("--private", help="Mark view as containing personal context.")
     ] = False,
+    pack: PackOpt = None,
 ) -> None:
-    """Copy a standalone HTML artifact into the workspace and link it to map places."""
+    """Copy a standalone HTML artifact into the target pack and link it to map places."""
     try:
         w_start = date.fromisoformat(since) if since else None
         w_end = date.fromisoformat(until) if until else None
@@ -441,6 +522,7 @@ def view_register(
             window_end=w_end,
             topics=topic,
             private=private,
+            pack=pack,
         )
     except (OSError, WorkspaceError, ValueError, duckdb.Error) as exc:
         fail(str(exc))
@@ -477,7 +559,8 @@ def card_search(
     ] = None,
     layer: Annotated[str | None, typer.Option("--layer", help="Filter by layer.")] = None,
     kind: Annotated[
-        str | None, typer.Option("--kind", help="Card kind: dig, view, highlight or reading.")
+        str | None,
+        typer.Option("--kind", help="Card kind: dig, view, highlight, reading, or note."),
     ] = None,
     topic: Annotated[
         str | None, typer.Option("--topic", help="Topic ID, including descendant topics.")
@@ -564,7 +647,7 @@ def view_list(ctx: typer.Context) -> None:
 def dig_cmd(
     ctx: typer.Context,
     place: Annotated[list[str], typer.Option("--place", help="Place ID(s) on the footprint.")],
-    layer: Annotated[str, typer.Option("--layer", help="Layer name.")] = "research",
+    layer: Annotated[str | None, typer.Option("--layer", help="Layer name.")] = None,
     question: Annotated[
         str, typer.Option("--question", "-q", help="Question to investigate.")
     ] = "",
@@ -584,17 +667,20 @@ def dig_cmd(
     vault: Annotated[
         Path | None, typer.Option("--vault", help="Optional read-only vault directory.")
     ] = None,
+    pack: PackOpt = None,
 ) -> None:
     """Run one headless dig session through `agent-run` and store the resulting card."""
     try:
         with connect(ctx.obj.workspace, read_only=True) as con:
-            defaults = api.layer_windows(con).get(layer, {})
+            target_layer = layer or api.default_layer(con)
+            api.require_layer(con, target_layer)
+            defaults = api.layer_windows(con).get(target_layer, {})
         start_s = since or defaults.get("start") or str(date.today())
         end_s = until or defaults.get("end") or start_s
         trigger = dig.Trigger.from_json(
             {
                 "places": place,
-                "layer": layer,
+                "layer": target_layer,
                 "start": start_s,
                 "end": end_s,
                 "topic": topic,
@@ -618,7 +704,7 @@ def dig_cmd(
         elif ev == "error":
             session_error = str(data.get("message") or "dig failed")
 
-    dig.run(broker, trigger, on_event, refresh=refresh_card, agent=agent, effort=effort)
+    dig.run(broker, trigger, on_event, refresh=refresh_card, agent=agent, effort=effort, pack=pack)
     if session_error:
         fail(session_error)
     if result_card is None:

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from region_atlas import dig
-from region_atlas.store import init_workspace
+from region_atlas.store import init_workspace, packs_dir
 
 
 @pytest.fixture
@@ -156,8 +156,9 @@ def test_review_fixes_for_lookup_privacy_and_sources(broker: dig.Broker) -> None
     )
     assert first["visibility"] == "private"
     assert [c["card_id"] for c in dig.lookup(broker, _trigger())] == [first["card_id"]]
-    # A card body in the workspace is the agent's own output, never a source.
-    body = broker.workspace / "cards" / f"{first['card_id']}.md"
+    # A card body in the pack is the agent's own output, never a source.
+    body = packs_dir(broker.workspace) / "ai-bio" / "cards" / f"{first['card_id']}.md"
+    assert body.is_file()
     assert dig.fetch_source(broker, str(body)).text is None
     snapshot = broker.workspace / "evidence" / "sha256" / "abc"
     snapshot.write_text("captured page text that can be quoted")

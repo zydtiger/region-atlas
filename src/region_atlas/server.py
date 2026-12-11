@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 import duckdb
 
-from region_atlas import api, dig
+from region_atlas import api, dig, store
 from region_atlas.store import store_path
 
 STATIC_TYPES = {
@@ -33,9 +33,9 @@ def parse_view(query: dict[str, list[str]], con: duckdb.DuckDBPyConnection) -> a
     def one(key: str, default: str | None = None) -> str | None:
         return query.get(key, [default])[0]
 
-    layer = one("layer", "research") or "research"
-    if layer not in api.LAYERS:
-        raise ValueError(f"unknown layer: {layer}")
+    default_layer = api.default_layer(con)
+    layer = one("layer", default_layer) or default_layer
+    api.require_layer(con, layer)
     defaults = api.layer_windows(con)[layer]
     bbox = tuple(float(x) for x in (one("bbox") or "-180,-85,180,85").split(","))
     if len(bbox) != 4:
@@ -142,9 +142,34 @@ class Handler(BaseHTTPRequestHandler):
                 break
         if not dig.SLUG_RE.fullmatch(slug):
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
-        views_root = (self.app.workspace / "views").resolve()
-        target = (views_root / slug / filename).resolve()
-        if not target.is_relative_to(views_root) or not target.is_file():
+        pack_name: str | None = None
+        with self.app.db() as con:
+            row = con.execute(
+                "SELECT pack FROM card"
+                " WHERE kind = 'view' AND attrs->>'slug' = ?"
+                "   AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = card.card_id)"
+                " ORDER BY as_of DESC LIMIT 1",
+                [slug],
+            ).fetchone()
+            if row and row[0]:
+                pack_name = str(row[0])
+        roots: list[Path] = []
+        if pack_name:
+            packs_root = store.packs_dir(self.app.workspace).resolve()
+            pack_dir = (packs_root / pack_name).resolve()
+            if pack_dir.is_relative_to(packs_root):
+                roots.append((pack_dir / "views").resolve())
+        roots.append((self.app.workspace / "views").resolve())
+        target: Path | None = None
+        for views_root in roots:
+            candidate = views_root / slug / filename
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(views_root) and resolved.is_file():
+                target = resolved
+                break
+            if candidate.is_symlink():
+                return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+        if target is None:
             return self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         try:
             body = target.read_bytes()
@@ -278,13 +303,21 @@ def get_sessions(handler: Handler, query: dict[str, list[str]]) -> None:
 def get_card_body(handler: Handler, query: dict[str, list[str]]) -> None:
     card_id = query["card_id"][0]
     with handler.app.db() as con:
-        row = con.execute("SELECT body_path FROM card WHERE card_id = ?", [card_id]).fetchone()
-    if row is None or row[0] is None:
+        rows = api._rows(
+            con,
+            "SELECT card_id, kind, body_path, pointer, pack, attrs FROM card WHERE card_id = ?",
+            [card_id],
+        )
+    if not rows:
         return handler.send_json({"error": "no body"}, HTTPStatus.NOT_FOUND)
-    path = (handler.app.workspace / row[0]).resolve()
-    if not path.is_relative_to(handler.app.workspace / "cards"):
-        return handler.send_json({"error": "bad body path"}, HTTPStatus.BAD_REQUEST)
-    handler.send_json({"card_id": card_id, "markdown": path.read_text()})
+    card = rows[0]
+    card["attrs"] = json.loads(card["attrs"]) if card.get("attrs") else {}
+    if card["kind"] not in ("view", "note") and not card.get("body_path"):
+        return handler.send_json({"error": "no body"}, HTTPStatus.NOT_FOUND)
+    markdown = api.card_body(handler.app.workspace, card)
+    if markdown is None:
+        return handler.send_json({"error": "no body"}, HTTPStatus.NOT_FOUND)
+    handler.send_json({"card_id": card_id, "markdown": markdown})
 
 
 @route("/api/timeline")
@@ -295,6 +328,8 @@ def get_timeline(handler: Handler, query: dict[str, list[str]]) -> None:
 @post("/api/dig/lookup")
 def post_lookup(handler: Handler, body: dict[str, Any]) -> None:
     trigger = dig.Trigger.from_json(body)
+    with handler.app.db() as con:
+        api.require_layer(con, trigger.layer)
     handler.send_json({"question_key": trigger.key(), "cards": dig.lookup(handler.app, trigger)})
 
 
@@ -306,6 +341,11 @@ def post_dig(handler: Handler, body: dict[str, Any]) -> None:
     effort = body.get("effort")
     if effort is not None and not isinstance(effort, str):
         raise ValueError("effort must be a string")
+    pack_name = body.get("pack")
+    if pack_name is not None and (not isinstance(pack_name, str) or not pack_name.strip()):
+        raise ValueError("pack must be a non-empty string")
+    with handler.app.db() as con:
+        api.require_layer(con, trigger.layer)
     dig.build_agent_command(agent, effort)  # validate before opening the SSE stream
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
@@ -329,6 +369,7 @@ def post_dig(handler: Handler, body: dict[str, Any]) -> None:
             resume=body.get("resume"),
             agent=agent,
             effort=effort,
+            pack=pack_name.strip() if isinstance(pack_name, str) else None,
         )
     except Exception as exc:  # the stream must end with an event the page can show
         emit("error", {"message": f"{type(exc).__name__}: {exc}"})

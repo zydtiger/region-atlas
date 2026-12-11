@@ -11,25 +11,32 @@ Pass the root `--json` flag (`region-atlas --json <command> ...`) whenever struc
 
 ## Storage and security boundaries
 
-- **Data directory:** `$XDG_DATA_HOME/region-atlas` (defaults to `~/.local/share/region-atlas`). Contains `store.duckdb`, `evidence/sha256/` (immutable source snapshots), `cards/`, `views/`, and `sessions/`. Do not edit or delete files under this directory by hand; use CLI commands so the DuckDB index and on-disk files stay consistent.
-- **Ingest credentials:** `$XDG_CONFIG_HOME/region-atlas/env` (defaults to `~/.config/region-atlas/env`, mode `0600`), holding `OPENALEX_API_KEY` and `SEC_USER_AGENT`. Non-ingest commands (`brief`, `sql`, `card`, `view`, `dig`, `serve`) never load this file.
+- **Domain packs directory (`<packs_dir>`):** Resolved from `$REGION_ATLAS_PACKS_DIR`, then `$XDG_CONFIG_HOME/region-atlas/config.toml` (`packs_dir`, `default_pack`, optional read-only `vault_overlays`), falling back to `$XDG_DATA_HOME/region-atlas/packs`. Holds shared `places.toml` and one `<pack>/` subdirectory per domain pack (`pack.toml`, `cards/*.md` with YAML frontmatter, `views/<slug>/` with `<card_id>.meta.json` and active pointers, `events/*.jsonl`, and `series/*.jsonl`).
+- **Runtime data directory (`$XDG_DATA_HOME/region-atlas`):** Defaults to `~/.local/share/region-atlas`. Holds `store.duckdb` (a pure derived read-model index rebuildable offline via `region-atlas index`), `evidence/sha256/` (immutable content-addressed source snapshots), and `sessions/`.
+- **Config & ingest credentials (`$XDG_CONFIG_HOME/region-atlas/`):** `config.toml` configures `packs_dir`, `default_pack`, and optional read-only `vault_overlays`; `env` (mode `0600`) holds `OPENALEX_API_KEY` and `SEC_USER_AGENT`. Non-ingest commands (`brief`, `sql`, `card`, `view`, `dig`, `serve`, `index`, `migrate`) never load `env`.
 - **Immutability & provenance:**
   - `derivation = 'inferred'` events proposed by agents never enter aggregated metrics.
+  - `sum_value` metrics lock to a single `currency` so native-currency series (such as `CNY`) never mix with `USD` or other units.
+  - Pack identifiers (`layer`, `event_type`, `metric_id`, `topic_id`, and view `slug`) must be unique across mounted packs; collisions fail fast.
   - Cards and views are never edited in place; updates set `supersedes` to replace the older card ID while keeping history intact.
   - `verified = true` on an evidence row is set strictly by `evidence.locate` matching at least 12 letters/digits verbatim in the fetched source snapshot or note. Paraphrases fail verification.
-  - Referencing any file under `--vault` marks the resulting card `private`, and any later refresh or superseding card inherits `private`.
+  - Referencing any file under `--vault` marks the resulting card `private`, and any later refresh or superseding card inherits `private`. Read-only `vault_overlays` notes with `places:` in YAML frontmatter index as `kind = 'note'`, `visibility = 'private'` without mutating the vault.
 - **Notes vault handoff:** When a task needs `--vault` (read-only personal notes context) or `--dir` (`card export` draft target), resolve the vault root and draft export directory from caller instructions or active workspace conventions—never guess or hardcode personal filesystem paths.
 
 ## Core commands
 
-### 1. Initialize and refresh sources
+### 1. Initialize, index, migrate, and refresh sources
 
 ```bash
 region-atlas --json init
-region-atlas --json refresh --days 21
-region-atlas --json ingest <openalex|nih|nsf|form-d|federal-register|eur-lex|csl|polymarket|talent|digest> ...
+region-atlas --json index
+region-atlas --json migrate [--target /path/to/packs] [--prune-legacy]
+region-atlas --json refresh --days 21 [--pack PACK]
+region-atlas --json ingest <openalex|nih|nsf|form-d|federal-register|eur-lex|csl|polymarket|talent|digest> [--pack PACK] ...
 region-atlas --json metrics build
 ```
+
+`index` rebuilds `store.duckdb` deterministically from `<packs_dir>/places.toml`, every `<packs_dir>/<pack>/`, optional `vault_overlays`, and `sessions/*/context.json`, verifying citations offline against `evidence/sha256/`. `migrate` exports a legacy `store.duckdb` workspace into self-contained pack files, rebuilds and checks full parity, and removes legacy `cards/`, `views/`, and `opinion/` when `--prune-legacy` is passed.
 
 ### 2. Survey a region, then query metrics or store tables (read-only)
 
@@ -50,10 +57,11 @@ region-atlas --json sql "SELECT entity_id, name, kind FROM entity WHERE entity_t
 ```
 
 `sql` accepts a single `SELECT` or `WITH` query, disables external DuckDB access, runs inside a rolled-back read-only transaction, and returns at most 200 rows. Key tables:
+- `layer_def(layer, pack, label, color, window_days, place_metrics, corridor_metric, sort_order)` and `metric_def(metric_id, event_types, unit, currency, label, aggregate, scope_kind, ...)`
 - `entity(entity_id, entity_type, name, kind, lat, lon, attrs, redirect_to)` and `place_relation(child, parent, relation, regime, valid_from, valid_to)`
-- `event(event_id, event_type, occurred_at, value_usd, derivation, source, source_url, producer, title, attrs)` with edge tables `event_entity`, `event_place`, `event_topic`
+- `event(event_id, event_type, occurred_at, value, currency, value_usd, derivation, source, source_url, producer, title, attrs)` with edge tables `event_entity`, `event_place`, `event_topic`
 - `metric(scope_id, topic_id, period_start, grain, metric_id, counting, direction, value, coverage)`
-- `card`, `card_place`, `card_entity`, `card_topic`, `card_evidence`, and `evidence`
+- `card` (including `pack`, `kind` in `dig|view|highlight|reading|note`), `card_place`, `card_entity`, `card_topic`, `card_evidence`, and `evidence`
 
 ### 3. Search and archive evidence cards (`card`)
 
@@ -68,7 +76,7 @@ region-atlas --json card search [--place PLACE ...] [--layer LAYER] [--kind KIND
 Emit a structured regional synthesis card with verbatim-checked quotations (from `http(s)://` URLs, `work:arxiv:<id>`, or an allowed `--vault` note path):
 
 ```bash
-region-atlas --json card emit --file card.json [--vault /path/to/vault] [--supersedes <old_card_id>]
+region-atlas --json card emit --file card.json [--pack PACK] [--vault /path/to/vault] [--supersedes <old_card_id>]
 region-atlas --json card show <card_id>
 region-atlas card export <card_id> --dir /path/to/drafts
 ```
@@ -112,6 +120,7 @@ region-atlas --json dig \
   --place place:hub:hong-kong \
   --layer talent \
   --question "What changed in cross-border hospital AI hiring?" \
+  [--pack PACK] \
   --agent profile:deep
 ```
 
@@ -130,6 +139,7 @@ region-atlas --json view register dashboard.html \
   --summary "Interactive comparison across hubs" \
   --place place:hub:hong-kong \
   --place place:csa:148:target \
+  [--pack PACK] \
   [--markdown summary.md] [--data data.json] \
   [--topic topic:ai] \
   [--private]

@@ -15,30 +15,104 @@ from typing import Any
 
 import duckdb
 
+from region_atlas import store
 from region_atlas.ids import corridor_id, corridor_places
 from region_atlas.metrics import ALL_TOPICS, PLACE_ROLES, TOPIC_CLOSURE
 from region_atlas.store import rollup_cte
 
+# Fallback defaults used only if `layer_def` has not been populated yet.
 LAYERS = ("research", "capital", "talent", "policy", "opinion")
-# The first place metric sizes the map bubbles.
-PLACE_METRICS = {"research": ["papers", "grants"], "capital": ["round_usd", "rounds", "fund_usd"]}
-METRIC_LABELS = {
+_FALLBACK_LAYERS: tuple[dict[str, Any], ...] = (
+    {
+        "layer": "research",
+        "pack": "ai-bio",
+        "label": "research",
+        "color": "#1f6feb",
+        "window_days": 56,
+        "place_metrics": ["papers", "grants"],
+        "corridor_metric": None,
+        "sort_order": 0,
+    },
+    {
+        "layer": "capital",
+        "pack": "ai-bio",
+        "label": "capital",
+        "color": "#b5651d",
+        "window_days": 56,
+        "place_metrics": ["round_usd", "rounds", "fund_usd"],
+        "corridor_metric": "capital_flow",
+        "sort_order": 1,
+    },
+    {
+        "layer": "talent",
+        "pack": "ai-bio",
+        "label": "talent",
+        "color": "#2e8b57",
+        "window_days": 3653,
+        "place_metrics": [],
+        "corridor_metric": "talent_flow",
+        "sort_order": 2,
+    },
+    {
+        "layer": "policy",
+        "pack": "ai-bio",
+        "label": "policy",
+        "color": "#8e44ad",
+        "window_days": 1096,
+        "place_metrics": [],
+        "corridor_metric": "policy_actions",
+        "sort_order": 3,
+    },
+    {
+        "layer": "opinion",
+        "pack": "ai-bio",
+        "label": "opinion",
+        "color": "#c0392b",
+        "window_days": 56,
+        "place_metrics": [],
+        "corridor_metric": None,
+        "sort_order": 4,
+    },
+)
+_FALLBACK_METRIC_LABELS = {
     "round_usd": "raised in company rounds",
     "rounds": "company rounds",
     "fund_usd": "raised by funds and vehicles",
 }
-CORRIDOR_METRICS = {"capital": "capital_flow", "talent": "talent_flow", "policy": "policy_actions"}
 MAX_METRIC_CARDS = 12
 MAX_CARDS = 60
-# Default window length per layer, sized to how often each layer's events occur:
-# talent moves are yearly, policy stages are months to years apart.
-LAYER_SPANS = {
-    "research": timedelta(weeks=8),
-    "capital": timedelta(weeks=8),
-    "opinion": timedelta(weeks=8),
-    "talent": timedelta(days=3653),
-    "policy": timedelta(days=1096),
-}
+
+
+def layer_defs(con: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+    rows = store.layers(con)
+    return rows if rows else [dict(r) for r in _FALLBACK_LAYERS]
+
+
+def layer_names(con: duckdb.DuckDBPyConnection) -> list[str]:
+    return [row["layer"] for row in layer_defs(con)]
+
+
+def layer_def(con: duckdb.DuckDBPyConnection, layer: str) -> dict[str, Any] | None:
+    return next((row for row in layer_defs(con) if row["layer"] == layer), None)
+
+
+def default_layer(con: duckdb.DuckDBPyConnection) -> str:
+    names = layer_names(con)
+    return "research" if "research" in names else names[0]
+
+
+def require_layer(con: duckdb.DuckDBPyConnection, layer: str) -> dict[str, Any]:
+    found = layer_def(con, layer)
+    if found is None:
+        raise ValueError(f"unknown layer: {layer}")
+    return found
+
+
+def metric_labels(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
+    rows = con.execute(
+        "SELECT metric_id, label FROM metric_def WHERE label IS NOT NULL AND trim(label) <> ''"
+    ).fetchall()
+    return {str(m_id): str(label) for m_id, label in rows}
 
 
 @dataclass(frozen=True)
@@ -106,17 +180,22 @@ def latest_week(con: duckdb.DuckDBPyConnection) -> date:
 
 
 def meta(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    layer_rows = layer_defs(con)
+    names = [row["layer"] for row in layer_rows]
     topics = _rows(con, "SELECT topic_id, parent, label FROM topic ORDER BY topic_id")
     windows = layer_windows(con)
+    default_l = "research" if "research" in windows else names[0]
     blocs = _rows(
         con,
         "SELECT entity_id AS place_id, name FROM entity WHERE entity_type = 'place' AND kind = 'bloc'"
         " AND redirect_to IS NULL ORDER BY name",
     )
     return {
-        "layers": LAYERS,
+        "layers": names,
+        "layer_defs": {row["layer"]: row for row in layer_rows},
+        "metric_labels": metric_labels(con),
         "topics": [{"topic_id": ALL_TOPICS, "parent": None, "label": "All topics"}, *topics],
-        "default_window": {k: windows["research"][k] for k in ("start", "end")},
+        "default_window": {k: windows[default_l][k] for k in ("start", "end")},
         "layer_windows": windows,
         "blocs": blocs,
     }
@@ -125,6 +204,7 @@ def meta(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
 def layer_windows(con: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]]:
     """Per layer: a default window ending at the layer's latest data (never after the latest
     ingested week), and the first and last dates of its data."""
+    layer_rows = layer_defs(con)
     week_end = latest_week(con) + timedelta(days=6)
     ranges = {
         layer: (first, last)
@@ -135,14 +215,16 @@ def layer_windows(con: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]]:
         ).fetchall()
     }
     series = con.execute("SELECT min(ts)::DATE, max(ts)::DATE FROM series").fetchone()
-    if series and series[0]:
+    if series and series[0] and any(row["layer"] == "opinion" for row in layer_rows):
         ranges.setdefault("opinion", series)
     out: dict[str, dict[str, Any]] = {}
-    for layer in LAYERS:
+    for row in layer_rows:
+        layer = row["layer"]
+        span = timedelta(days=int(row["window_days"]))
         first, last = ranges.get(layer, (None, None))
         end = min(last, week_end) if last else week_end
         out[layer] = {
-            "start": str(end - LAYER_SPANS[layer]),
+            "start": str(end - span),
             "end": str(end),
             "first": str(first) if first else None,
             "last": str(last) if last else None,
@@ -328,7 +410,8 @@ def map_layer(con: duckdb.DuckDBPyConnection, view: View) -> dict[str, Any]:
     all_places = places(con)
     by_id = {p["place_id"]: p for p in all_places}
     shown = [p for p in all_places if p["level"] in view.place_levels]
-    metric_ids = PLACE_METRICS.get(view.layer, [])
+    ldef = layer_def(con, view.layer)
+    metric_ids = list(ldef["place_metrics"]) if ldef else []
     totals: dict[str, float] = {}
     if metric_ids:
         series = _metric_series(con, metric_ids[0], [p["place_id"] for p in shown], view)
@@ -367,8 +450,9 @@ def bloc_members(con: duckdb.DuckDBPyConnection, view: View, place_ids: list[str
 def _corridor_values(
     con: duckdb.DuckDBPyConnection, view: View, by_id: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    metric_id = CORRIDOR_METRICS.get(view.layer)
-    if metric_id is None:
+    ldef = layer_def(con, view.layer)
+    metric_id = ldef["corridor_metric"] if ldef else None
+    if not metric_id:
         return []
     grain, spans = periods(view, _precision(con, metric_id))
     rows = _rows(
@@ -443,11 +527,19 @@ def _metric_cards(
     con: duckdb.DuckDBPyConnection, view: View, scope_ids: list[str], by_id: dict[str, Any]
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for metric_id in PLACE_METRICS.get(view.layer, []):
+    ldef = layer_def(con, view.layer)
+    order = list(ldef["place_metrics"]) if ldef else []
+    labels = metric_labels(con)
+    for metric_id in order:
         unit = con.execute(
             "SELECT unit FROM metric_def WHERE metric_id = ?", [metric_id]
         ).fetchone()
         previous = _previous_totals(con, metric_id, scope_ids, view)
+        label = (
+            labels.get(metric_id)
+            or _FALLBACK_METRIC_LABELS.get(metric_id)
+            or metric_id.replace("_", " ")
+        )
         for (scope, _), pts in _metric_series(con, metric_id, scope_ids, view).items():
             total = sum(p["value"] or 0.0 for p in pts)
             out.append(
@@ -455,7 +547,7 @@ def _metric_cards(
                     "card_id": f"metric:{metric_id}:{scope}",
                     "kind": "metric",
                     "layer": view.layer,
-                    "title": f"{by_id[scope]['name']} · {METRIC_LABELS.get(metric_id, metric_id.replace('_', ' '))}",
+                    "title": f"{by_id[scope]['name']} · {label}",
                     "metric": metric_id,
                     "unit": unit[0] if unit else "",
                     "value": round(total, 2),
@@ -467,7 +559,6 @@ def _metric_cards(
                 }
             )
     # The layer's headline metric first (company rounds before funds), then the largest values.
-    order = PLACE_METRICS.get(view.layer, [])
     out.sort(key=lambda c: (order.index(c["metric"]), -float(c["value"])))
     return out[:MAX_METRIC_CARDS]
 
@@ -475,9 +566,12 @@ def _metric_cards(
 def _corridor_cards(
     con: duckdb.DuckDBPyConnection, view: View, by_id: dict[str, Any], target: str | None = None
 ) -> list[dict[str, Any]]:
-    metric_id = CORRIDOR_METRICS.get(view.layer)
-    if metric_id is None:
+    ldef = layer_def(con, view.layer)
+    metric_id = ldef["corridor_metric"] if ldef else None
+    if not metric_id:
         return []
+    labels = metric_labels(con)
+    label = labels.get(metric_id) or metric_id.replace("_", " ")
     out = []
     corridor_ids = [target] if target else _corridor_ids(con, metric_id)
     series = _metric_series(con, metric_id, corridor_ids, view, counting="whole")
@@ -499,7 +593,7 @@ def _corridor_cards(
                 "card_id": f"metric:{metric_id}:{scope}",
                 "kind": "metric",
                 "layer": view.layer,
-                "title": f"{by_id[a]['name']} ↔ {by_id[b]['name']} · {metric_id.replace('_', ' ')}",
+                "title": f"{by_id[a]['name']} ↔ {by_id[b]['name']} · {label}",
                 "metric": metric_id,
                 "corridor_id": scope,
                 "value": 0.0,
@@ -556,7 +650,8 @@ def instrument_cards(
         )
         SELECT h.instrument, i.name, i.kind AS branch, e.event_id, e.occurred_at,
                e.attrs->>'stage' AS stage, e.source_url,
-               (SELECT list(ep.place_id || '|' || ep.role) FROM event_place ep WHERE ep.event_id = e.event_id) AS places
+               (SELECT list(ep.place_id || '|' || ep.role ORDER BY ep.place_id, ep.role)
+                FROM event_place ep WHERE ep.event_id = e.event_id) AS places
         FROM hits h
         JOIN entity i ON i.entity_id = h.instrument
         JOIN event_entity ee ON ee.entity_id = h.instrument AND ee.role = 'subject'
@@ -607,11 +702,12 @@ def market_cards(
         con,
         """
         SELECT i.entity_id, i.name, i.attrs->>'url' AS url,
-               list(r.object || '|' || coalesce(r.attrs->>'role', 'subject')) AS places
+               list(r.object || '|' || coalesce(r.attrs->>'role', 'subject') ORDER BY r.object) AS places
         FROM entity i JOIN relation r ON r.subject = i.entity_id AND r.predicate = 'concerns'
         WHERE i.kind = 'market'
         GROUP BY ALL
         HAVING len(list_intersect(list(r.object), ?::VARCHAR[])) > 0
+        ORDER BY i.entity_id
         """,
         [scope],
     )
@@ -620,7 +716,7 @@ def market_cards(
     for c in contracts:
         rows = con.execute(
             "SELECT series_id, ts::DATE, value FROM series WHERE starts_with(series_id, ?)"
-            " AND ts::DATE BETWEEN ? AND ? ORDER BY ts",
+            " AND ts::DATE BETWEEN ? AND ? ORDER BY ts, series_id",
             [c["entity_id"] + ":", spans[0][0], spans[-1][1]],
         ).fetchall()
         if not rows:
@@ -666,14 +762,14 @@ def stored_cards(
         """
         SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
                c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
-               c.status, c.visibility, c.producer, c.attrs
+               c.status, c.visibility, c.producer, c.attrs, c.pack
         FROM card c
         WHERE EXISTS (SELECT 1 FROM card_place cp WHERE cp.card_id = c.card_id AND list_contains(?, cp.place_id))
           AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
           AND (c.layer IS NULL OR c.layer = ?)
           AND (c.window_end IS NULL OR c.window_end >= ?)
           AND (c.window_start IS NULL OR c.window_start <= ?)
-        ORDER BY c.as_of DESC
+        ORDER BY c.as_of DESC, c.card_id DESC
         LIMIT ?
         """,
         [scope, view.layer, view.start, view.end, MAX_CARDS],
@@ -702,7 +798,7 @@ def unplaced_cards(
         f"""
         SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
                c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
-               c.status, c.visibility, c.producer, c.attrs
+               c.status, c.visibility, c.producer, c.attrs, c.pack
         {where} ORDER BY c.as_of DESC, c.card_id LIMIT ?
         """,
         [*params, limit],
@@ -719,24 +815,28 @@ def hydrate(
     row["places"] = [
         {**by_id[p], "role": role}
         for p, role in con.execute(
-            "SELECT place_id, role FROM card_place WHERE card_id = ?", [cid]
+            "SELECT place_id, role FROM card_place WHERE card_id = ? ORDER BY place_id, role",
+            [cid],
         ).fetchall()
         if p in by_id
     ]
     row["topics"] = [
         r[0]
-        for r in con.execute("SELECT topic_id FROM card_topic WHERE card_id = ?", [cid]).fetchall()
+        for r in con.execute(
+            "SELECT topic_id FROM card_topic WHERE card_id = ? ORDER BY topic_id", [cid]
+        ).fetchall()
     ]
     row["entities"] = _rows(
         con,
         "SELECT ce.entity_id, ce.role, e.name FROM card_entity ce LEFT JOIN entity e USING (entity_id)"
-        " WHERE ce.card_id = ?",
+        " WHERE ce.card_id = ? ORDER BY ce.entity_id, ce.role",
         [cid],
     )
     row["evidence"] = _rows(
         con,
         'SELECT ev.evidence_id, ev.source_ref, ev.quote, ev.claim, ev.verified, ev.start, ev."end"'
-        " FROM card_evidence ce JOIN evidence ev USING (evidence_id) WHERE ce.card_id = ?",
+        " FROM card_evidence ce JOIN evidence ev USING (evidence_id)"
+        " WHERE ce.card_id = ? ORDER BY ev.evidence_id",
         [cid],
     )
     # Staleness drives refresh, which only dig cards offer.
@@ -794,7 +894,9 @@ class Scope:
             raise ValueError("give exactly one of place or corridor")
 
 
-def _scoped_sql(view: View, scope: Scope, start: date, end: date) -> tuple[str, list[Any]]:
+def _scoped_sql(
+    con: duckdb.DuckDBPyConnection, view: View, scope: Scope, start: date, end: date
+) -> tuple[str, list[Any]]:
     """A `WITH` clause ending in `scoped(event_id, weight)`: current, non-inferred events of the
     layer (or of the metric's types and derivations) in the topic and dates, on the scope.
 
@@ -804,7 +906,9 @@ def _scoped_sql(view: View, scope: Scope, start: date, end: date) -> tuple[str, 
     """
     params: list[Any] = []
     if scope.place:
-        roles = PLACE_ROLES if view.layer in PLACE_METRICS or scope.metric else None
+        ldef = layer_def(con, view.layer)
+        has_place_metrics = bool(ldef and ldef.get("place_metrics"))
+        roles = PLACE_ROLES if has_place_metrics or scope.metric else None
         hits = (
             "SELECT event_id, max(weight) AS weight FROM event_scope WHERE scope_id = ?"
             + (" AND list_contains(?, role)" if roles else "")
@@ -858,7 +962,7 @@ def events(
 ) -> dict[str, Any]:
     """The events behind a number, newest first, paged. `start`/`end` narrow the window to one
     period. `weight` is the scope's share of the event, so weights sum to the metric's value."""
-    with_sql, params = _scoped_sql(view, scope, start or view.start, end or view.end)
+    with_sql, params = _scoped_sql(con, view, scope, start or view.start, end or view.end)
     total = con.execute(
         f"{with_sql} SELECT count(*), sum(s.weight), sum(s.weight * e.value_usd) FROM scoped s"
         " JOIN event e USING (event_id)",
@@ -890,7 +994,7 @@ def profile(con: duckdb.DuckDBPyConnection, view: View, place_id: str) -> dict[s
     """Who and what is behind a place on the layer: its top entities per group and its top
     topics, each against the previous window of equal length. Computed from the store only."""
     prev = previous_view(view)
-    with_sql, params = _scoped_sql(view, Scope(place=place_id), prev.start, view.end)
+    with_sql, params = _scoped_sql(con, view, Scope(place=place_id), prev.start, view.end)
     usd = view.layer == "capital"
     groups = []
     for label, entity_type, roles in PROFILE_GROUPS.get(view.layer, []):
@@ -1001,7 +1105,7 @@ def sessions(con: duckdb.DuckDBPyConnection, q: str = "", limit: int = 200) -> d
         """
         SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
                c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
-               c.status, c.visibility, c.producer, c.attrs
+               c.status, c.visibility, c.producer, c.attrs, c.pack
         FROM card c
         WHERE c.kind = 'dig' AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
           AND (? = '' OR concat_ws(' ', c.title, c.question, c.attrs) ILIKE '%' || ? || '%')
@@ -1041,19 +1145,61 @@ def require_places(con: duckdb.DuckDBPyConnection, ids: list[str]) -> dict[str, 
     return found
 
 
-def archive_text(workspace: Path, directory: str, relative: str | None) -> str | None:
+def _resolve_archive(
+    workspace: Path, directory: str, relative: str | None, *, pack_name: str | None = None
+) -> Path | None:
     if not relative:
         return None
-    path = (workspace / relative).resolve()
-    if path.is_relative_to((workspace / directory).resolve()) and path.is_file():
-        return path.read_text(encoding="utf-8")
+    roots: list[Path] = []
+    if pack_name:
+        packs_root = store.packs_dir(workspace).resolve()
+        pack_dir = (packs_root / pack_name).resolve()
+        if pack_dir.is_relative_to(packs_root):
+            roots.append(pack_dir)
+    roots.append(workspace.resolve())
+    for base in roots:
+        allowed = (base / directory).resolve()
+        path = (base / relative).resolve()
+        if path.is_relative_to(allowed) and path.is_file():
+            return path
     return None
 
 
+def archive_text(
+    workspace: Path, directory: str, relative: str | None, *, pack_name: str | None = None
+) -> str | None:
+    path = _resolve_archive(workspace, directory, relative, pack_name=pack_name)
+    return path.read_text(encoding="utf-8") if path is not None else None
+
+
 def card_body(workspace: Path, card: dict[str, Any]) -> str | None:
+    pack_name = card.get("pack")
     if card["kind"] == "view":
-        return archive_text(workspace, "views", card["attrs"].get("markdown_file"))
-    return archive_text(workspace, "cards", card.get("body_path") or f"cards/{card['card_id']}.md")
+        return archive_text(
+            workspace, "views", card["attrs"].get("markdown_file"), pack_name=pack_name
+        )
+    path: Path | None = None
+    if card["kind"] == "note":
+        raw_path = card.get("body_path") or card.get("pointer")
+        if raw_path and Path(raw_path).is_absolute():
+            resolved = Path(raw_path).resolve()
+            overlays = store.load_config(workspace).vault_overlays
+            if any(resolved.is_relative_to(o.resolve()) for o in overlays) and resolved.is_file():
+                path = resolved
+        else:
+            path = _resolve_archive(workspace, "cards", raw_path, pack_name=pack_name)
+    else:
+        relative = card.get("body_path") or f"cards/{card['card_id']}.md"
+        path = _resolve_archive(workspace, "cards", relative, pack_name=pack_name)
+    if path is None:
+        return None
+    text = path.read_text(encoding="utf-8")
+    if text.startswith(("---\n", "---\r\n")):
+        from region_atlas import pack
+
+        _, body = pack.parse_card_file(path)
+        return body
+    return text
 
 
 def evidence_counts(card: dict[str, Any]) -> dict[str, int]:
@@ -1098,7 +1244,7 @@ def active_card_rows(
         con,
         f"""{prefix} SELECT c.* REPLACE (as_of::VARCHAR AS as_of) FROM card c
         WHERE {" AND ".join(conditions)}
-        ORDER BY c.kind IN ('view', 'dig') DESC, c.as_of DESC, c.card_id DESC""",
+        ORDER BY c.kind IN ('view', 'dig', 'note') DESC, c.as_of DESC, c.card_id DESC""",
         params,
     )
 
@@ -1131,8 +1277,15 @@ def brief(
     by_id = {p["place_id"]: p for p in places(con)} | targets
     windows = layer_windows(con)
     layers: dict[str, Any] = {}
-    result: dict[str, Any] = {"scope": scope, "topic": topic, "layers": layers, "syntheses": []}
-    for layer in LAYERS:
+    result: dict[str, Any] = {
+        "scope": scope,
+        "topic": topic,
+        "layers": layers,
+        "syntheses": [],
+        "instruments": [],
+        "markets": [],
+    }
+    for layer in layer_names(con):
         end = date.fromisoformat(windows[layer]["end"])
         start = (
             end - timedelta(days=days)
@@ -1175,7 +1328,7 @@ def brief(
     for row in active_card_rows(
         con,
         footprints=footprints,
-        kinds=["dig", "view"],
+        kinds=["dig", "view", "note"],
         layer=None,
         topic=topic,
         public_only=public_only,

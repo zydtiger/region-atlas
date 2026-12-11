@@ -4,18 +4,17 @@ Copied from the design note of 2026-11-10. This is the specification; `ARCHITECT
 
 ## Goal
 
-A map-centric, card-centric monitor of regional activity in AI, biotech, and medical research. It covers research output, capital, talent, policy, and opinion for hubs such as the Bay Area, Boston, Hong Kong, and Shenzhen, and treats geopolitics as a first-class subject. The dashboard is incomplete by design: exploring a place or a relationship sends an agent to fetch what is missing, and the answer stays on the map for next time.
-
-No code exists yet. This note records the design as discussed on 2026-11-10.
+A map-centric, card-centric spatial frontend over self-contained domain packs. The seed pack monitors regional activity in AI, biotech, and medical research across research output, capital, talent, policy, and opinion for hubs such as the Bay Area, Boston, Hong Kong, and Shenzhen, and additional packs (such as regional fiscal credit or infrastructure) mount alongside it over the same place graph. The dashboard is incomplete by design: exploring a place or a relationship sends an agent to fetch what is missing, and the answer stays on the map for next time.
 
 ## Decisions
 
-- Standalone project outside the notes vault. The dashboard does not index or parse the vault. Vault content reaches it only through a local agent session started from the dashboard.
+- Standalone project outside the notes vault. The dashboard does not index or parse the vault by default. Vault content reaches it either as private cards from a local agent session or as an explicit read-only overlay of place-tagged notes.
+- Domain definitions and research deliverables live as self-contained plain files inside domain packs (`<packs_dir>/<pack>/`). Runtime state (`store.duckdb`, `evidence/sha256/`, `sessions/`) stays separate under `$XDG_DATA_HOME/region-atlas`, and `store.duckdb` is a pure derived index that can be deleted and rebuilt from the pack files.
 - Existing CLIs and automations are reused at the artifact boundary. The dashboard consumes their outputs and changes none of them.
-- Geography is a required dimension of every card.
+- Geography is a required dimension of every card, shared across all packs through one canonical `places.toml` graph.
 - Corridors, meaning relationships between two places, are entities alongside places.
 - The interface has two bound panes, the map and the card stream. There is no separate hub panel.
-- Cards live in the dashboard's own storage. The notes vault is written only on explicit export, into a configured draft directory.
+- The notes vault is written only on explicit export, into a configured draft directory.
 
 ## Geographic Model
 
@@ -106,7 +105,7 @@ One core `event` table with the shared keys, and a JSON `attrs` column for type-
 | `derivation` | `source` (structured feed), `extracted` (model output with a verified quotation), or `inferred` (agent proposal) |
 | `source`, `source_url`, `evidence_id`, `producer` | Provenance. `producer` is an ingest job and version, or a session ID |
 
-`layer` (research, capital, talent, policy, opinion) is a property of the `event_type` registry entry, not a field on the event.
+`layer` is a property of the `event_type` registry entry, not a field on the event. Layers, event types, topics, and metric definitions are declared in each pack's `pack.toml` rather than hardcoded in the frontend or read model.
 
 Three edge tables hang off an event:
 
@@ -128,7 +127,7 @@ A metric row is keyed by `(scope_id, topic_id, period_start, grain, metric_id, c
 
 - `scope_id` is a place or a corridor. Corridor rows also carry `direction`.
 - `grain` is week, month, or quarter.
-- `metric_id` points to a registry entry that fixes the event types, unit, allowed `derivation` values, and a definition version.
+- `metric_id` points to a registry entry that fixes the event types, unit (and required currency when aggregating non-USD native amounts via `sum_value`), allowed `derivation` values, and a definition version.
 - `counting` is `fractional` or `whole`.
 - `coverage` marks periods where a source reported a gap.
 
@@ -175,11 +174,13 @@ A session is one agent run. It records the trigger context (footprint, layer, wi
 
 A card is the unit the interface shows. Fields: question, body or pointer, `places[]` with roles (`subject`, `issuer`, `target`, `origin`, `destination`), entities, topic, covered time window, `as_of`, evidence IDs, producing session, `supersedes`, status, and `kind`.
 
-| Producer | Stored in the dashboard | Body lives in |
+| Producer | Stored in `store.duckdb` | Source of truth on disk |
 | --- | --- | --- |
-| Dig session | Index row and Markdown body | Dashboard `cards/` |
-| Digest run | Index row and pointer | Run directory |
-| finresearch case | Index row and pointer | Case `reports/` |
+| Dig session or `card emit` | Derived index row | `<packs_dir>/<pack>/cards/<id>.md` (YAML frontmatter + Markdown body) |
+| Registered view | Derived index row | `<packs_dir>/<pack>/views/<slug>/` (`<id>.{html,md,json,meta.json}` + active pointers) |
+| Ingest job or external feed | Derived index rows | `<packs_dir>/<pack>/events/*.jsonl` and `series/*.jsonl` |
+| Digest run | Derived index row and pointer | Run directory (or exported pack JSONL) |
+| finresearch case | Derived index row and pointer | Case `reports/` |
 
 Rules:
 
@@ -188,15 +189,27 @@ Rules:
 - Staleness depends on how many new events landed on the footprint since `as_of`, not on a fixed TTL.
 
 ```text
-$XDG_DATA_HOME/region-atlas/   # default ~/.local/share/region-atlas
-├── store.duckdb               # entities, events, metrics, and the card, session, evidence index
-├── evidence/sha256/           # captured snapshots
-├── sessions/<id>/             # context.json, transcript.jsonl
-├── cards/<id>.md              # dig-session cards only
-└── views/<slug>/              # standalone interactive HTML views
+<packs_dir>/                   # configured in $XDG_CONFIG_HOME/region-atlas/config.toml
+│                              # (e.g. ~/Documents/Region Atlas; fallback $XDG_DATA_HOME/region-atlas/packs)
+├── places.toml                # shared place graph and roll-up relations across all packs
+└── <pack>/                    # e.g. ai-bio, cn-credit
+    ├── pack.toml              # layers, event_types, metrics, topics, topic_map
+    ├── cards/<id>.md          # self-contained YAML frontmatter + Markdown synthesis
+    ├── views/<slug>/          # index.html, index.md, data.json, meta.json + <id>.* archives
+    ├── events/<source>.jsonl  # idempotent event, entity, relation, window, and gap records
+    └── series/<source>.jsonl  # instrument price / indicator series
+
+$XDG_DATA_HOME/region-atlas/   # default ~/.local/share/region-atlas (machine runtime & index)
+├── store.duckdb               # pure derived read-model index rebuilt from <packs_dir>
+├── evidence/sha256/           # content-addressed source snapshots for offline verification
+└── sessions/<id>/             # context.json, transcript.jsonl
+
+$XDG_CONFIG_HOME/region-atlas/ # default ~/.config/region-atlas
+├── config.toml                # packs_dir, default_pack, optional read-only vault overlays
+└── env                        # mode 0600 ingest credentials (never loaded by serve/dig/brief)
 ```
 
-Data lives in `$XDG_DATA_HOME/region-atlas` (`~/.local/share/region-atlas`), and credentials live in `$XDG_CONFIG_HOME/region-atlas/env` (`~/.config/region-atlas/env`). The index can be rebuilt from the files.
+Human- and agent-readable domain files live in `<packs_dir>`, runtime index and verification snapshots live in `$XDG_DATA_HOME/region-atlas`, and configuration and credentials live in `$XDG_CONFIG_HOME/region-atlas`. Deleting `store.duckdb` loses no domain data; `region-atlas index` rebuilds the entire store from `<packs_dir>` and re-verifies citations against `evidence/sha256/`.
 
 ## AI Integration
 

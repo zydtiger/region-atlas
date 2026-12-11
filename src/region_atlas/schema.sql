@@ -55,7 +55,18 @@ CREATE TABLE IF NOT EXISTS relation (
     PRIMARY KEY (subject, predicate, object, valid_from)
 );
 
--- Registries, loaded from data files on init.
+-- Registries, loaded from each pack's pack.toml on init and index.
+CREATE TABLE IF NOT EXISTS layer_def (
+    layer           VARCHAR PRIMARY KEY,
+    pack            VARCHAR NOT NULL,
+    label           VARCHAR NOT NULL,
+    color           VARCHAR NOT NULL,
+    window_days     INTEGER NOT NULL,
+    place_metrics   VARCHAR[] NOT NULL,   -- the first one sizes the map bubbles
+    corridor_metric VARCHAR,
+    sort_order      INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS event_type (
     event_type  VARCHAR PRIMARY KEY,
     layer       VARCHAR NOT NULL,
@@ -68,7 +79,7 @@ CREATE TABLE IF NOT EXISTS metric_def (
     unit        VARCHAR NOT NULL,
     derivations VARCHAR[] NOT NULL,
     sources     VARCHAR[] NOT NULL,     -- a gap in any of these marks World and corridor rows
-    aggregate   VARCHAR NOT NULL,   -- count | sum_value_usd
+    aggregate   VARCHAR NOT NULL,   -- count | sum_value_usd | sum_value (native `currency`)
     scope_kind  VARCHAR NOT NULL,   -- place | corridor
     version     INTEGER NOT NULL,
     description VARCHAR
@@ -76,6 +87,9 @@ CREATE TABLE IF NOT EXISTS metric_def (
 
 -- Sources that attribute places; only their gaps mark place rows.
 ALTER TABLE metric_def ADD COLUMN IF NOT EXISTS place_sources VARCHAR[];
+-- Required for `sum_value`: only events in this currency are summed, so units never mix.
+ALTER TABLE metric_def ADD COLUMN IF NOT EXISTS currency VARCHAR;
+ALTER TABLE metric_def ADD COLUMN IF NOT EXISTS label VARCHAR;
 
 CREATE TABLE IF NOT EXISTS topic (
     topic_id VARCHAR PRIMARY KEY,   -- topic:ai.compute.chips
@@ -228,6 +242,10 @@ CREATE TABLE IF NOT EXISTS card (
     producer     VARCHAR NOT NULL,
     attrs        JSON
 );
+
+-- The pack whose files hold the card (`<packs_dir>/<pack>/cards|views/...`). DuckDB cannot add
+-- a NOT NULL column with IF NOT EXISTS; writers always set it.
+ALTER TABLE card ADD COLUMN IF NOT EXISTS pack VARCHAR DEFAULT 'ai-bio';
 
 CREATE TABLE IF NOT EXISTS card_place (
     card_id  VARCHAR NOT NULL,

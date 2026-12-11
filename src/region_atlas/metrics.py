@@ -54,14 +54,23 @@ def build(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
     return {metric: int(n) for metric, n in rows}
 
 
-def _value(aggregate_col: str) -> str:
+# The magnitude a sum metric adds up: USD amounts, or native amounts in the metric's currency.
+AMOUNT = "CASE WHEN m.aggregate = 'sum_value' THEN e.value ELSE e.value_usd END"
+# Events a metric admits: every event for counts; for sums, only events carrying the amount
+# (and, for `sum_value`, only in the metric's currency, so units and currencies never mix).
+ADMITS = """(m.aggregate = 'count'
+            OR (m.aggregate = 'sum_value_usd' AND e.value_usd IS NOT NULL)
+            OR (m.aggregate = 'sum_value' AND e.value IS NOT NULL AND e.currency = m.currency))"""
+
+
+def _value() -> str:
     # fractional: weight-scaled; whole: each event once per scope
     return f"""
         CASE WHEN m.aggregate = 'count' THEN
                 CASE WHEN c.counting = 'fractional' THEN sum(s.weight) ELSE count(DISTINCT s.event_id) END
              ELSE
-                CASE WHEN c.counting = 'fractional' THEN sum(s.weight * {aggregate_col})
-                     ELSE sum({aggregate_col}) END
+                CASE WHEN c.counting = 'fractional' THEN sum(s.weight * {AMOUNT})
+                     ELSE sum({AMOUNT}) END
         END
     """
 
@@ -81,7 +90,7 @@ def _build_places(con: duckdb.DuckDBPyConnection, grain: str) -> None:
         ),
         counting(counting) AS (VALUES ('fractional'), ('whole'))
         SELECT s.scope_id, t.topic_id, date_trunc('{grain}', e.occurred_at)::DATE, '{grain}',
-               m.metric_id, c.counting, {_value("e.value_usd")}
+               m.metric_id, c.counting, {_value()}
         FROM scoped s
         JOIN event e ON e.event_id = s.event_id
         JOIN event_topics t ON t.event_id = s.event_id
@@ -90,7 +99,7 @@ def _build_places(con: duckdb.DuckDBPyConnection, grain: str) -> None:
             AND list_contains(m.derivations, e.derivation)
         CROSS JOIN counting c
         WHERE e.superseded_by IS NULL
-          AND (m.aggregate = 'count' OR e.value_usd IS NOT NULL)
+          AND {ADMITS}
         GROUP BY s.scope_id, t.topic_id, date_trunc('{grain}', e.occurred_at), m.metric_id, m.aggregate, c.counting
         """
     )
@@ -124,7 +133,7 @@ def _build_corridors(con: duckdb.DuckDBPyConnection, grain: str) -> None:
         ),
         counting(counting) AS (VALUES ('fractional'), ('whole'))
         SELECT s.scope_id, t.topic_id, date_trunc('{grain}', e.occurred_at)::DATE, '{grain}',
-               m.metric_id, c.counting, s.direction, {_value("e.value_usd")}
+               m.metric_id, c.counting, s.direction, {_value()}
         FROM scoped s
         JOIN event e ON e.event_id = s.event_id
         JOIN event_topics t ON t.event_id = s.event_id
@@ -133,7 +142,7 @@ def _build_corridors(con: duckdb.DuckDBPyConnection, grain: str) -> None:
             AND list_contains(m.derivations, e.derivation)
         CROSS JOIN counting c
         WHERE e.superseded_by IS NULL
-          AND (m.aggregate = 'count' OR e.value_usd IS NOT NULL)
+          AND {ADMITS}
         GROUP BY s.scope_id, t.topic_id, date_trunc('{grain}', e.occurred_at), m.metric_id, m.aggregate, c.counting,
                  s.direction
         """

@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 
 from region_atlas import api, dig, server
 from region_atlas.cli import app
-from region_atlas.store import connect, data_dir, default_env_path, init_workspace
+from region_atlas.store import connect, data_dir, default_env_path, init_workspace, packs_dir
 
 runner = CliRunner()
 HUB = "place:csa:148"
@@ -103,7 +103,7 @@ def test_view_lifecycle(
     assert cli("view", "show", "atlas")["markdown"] is None
     assert "Benchmark" in runner.invoke(app, ["view", "show", "atlas"]).stdout
     assert runner.invoke(app, ["view", "show", report["card_id"]]).exit_code == 1
-    base = data_dir() / "views/atlas"
+    base = packs_dir() / "ai-bio" / "views/atlas"
     for file, pointer in [(md, "index.md"), (data, "data.json")]:
         assert (base / (report["card_id"] + file.suffix)).read_bytes() == file.read_bytes()
         assert not (base / pointer).exists()
@@ -184,7 +184,9 @@ def cards(tmp_path: Path, registration: list[str], monkeypatch: pytest.MonkeyPat
                            VALUES (?, 'topic:*', '2026-11-30', 'week', ?, ?, ?, 7)""",
                 [scope, metric, counting, direction],
             )
-    (data_dir() / "cards/digest.md").write_text("x" * 4500 + " narrative match")
+    cards_dir = packs_dir() / "ai-bio" / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    (cards_dir / "digest.md").write_text("x" * 4500 + " narrative match")
     monkeypatch.delenv("ATLAS_DOSSIER_TEST", raising=False)
     env = default_env_path()
     env.parent.mkdir(parents=True, exist_ok=True)
@@ -272,7 +274,7 @@ def test_pointer_update_rolls_back(
     values.write_text("false")
     opts = [*registration, "--markdown", str(md), "--data", str(values)]
     first = cli(*opts)
-    base = data_dir() / "views/atlas"
+    base = packs_dir() / "ai-bio" / "views/atlas"
     before = {p.name: p.read_bytes() for p in base.iterdir()}
     md.write_text("second")
     replace = Path.replace

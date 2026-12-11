@@ -30,6 +30,7 @@ from typing import Any
 import duckdb
 
 from region_atlas import api, steps
+from region_atlas import pack as pack_mod
 from region_atlas.evidence import store_evidence
 from region_atlas.http import SourceError, request
 from region_atlas.ids import event_id, question_key, split_id, ulid
@@ -68,9 +69,9 @@ class Trigger:
         for place in places:
             if split_id(place)[0] != "place":
                 raise ValueError(f"not a place: {place}")
-        layer = data.get("layer") or "research"
-        if layer not in api.LAYERS:
-            raise ValueError(f"unknown layer: {layer}")
+        layer = str(data.get("layer") or "research").strip()
+        if not layer:
+            raise ValueError("layer is required")
         bbox = data.get("bbox")
         if bbox is not None and (
             len(bbox) != 4 or not all(isinstance(v, int | float) for v in bbox)
@@ -211,12 +212,13 @@ def lookup(broker: Broker, trigger: Trigger) -> list[dict[str, Any]]:
     """Earlier dig cards for this trigger: the same question key, or the same places and layer
     with an overlapping window. Superseded cards are skipped."""
     with broker.db() as con:
+        api.require_layer(con, trigger.layer)
         rows = api._rows(
             con,
             """
             SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer,
                    c.body_path, c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id,
-                   c.supersedes, c.status, c.visibility, c.producer, c.attrs
+                   c.supersedes, c.status, c.visibility, c.producer, c.attrs, c.pack
             FROM card c
             WHERE c.kind = 'dig'
               AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
@@ -247,9 +249,9 @@ def load_card(broker: Broker, card_id: str) -> dict[str, Any]:
 
 
 def _with_body(broker: Broker, card: dict[str, Any]) -> dict[str, Any]:
-    if card.get("body_path"):
-        path = broker.workspace / card["body_path"]
-        card["body"] = path.read_text() if path.is_file() else ""
+    if card.get("body_path") or card.get("kind") == "note":
+        body = api.card_body(broker.workspace, card)
+        card["body"] = body if body is not None else ""
     return card
 
 
@@ -361,6 +363,7 @@ class DigState:
     supersedes: str | None
     private: bool = False  # set when refreshing or resuming a private card
     cards: list[str] = field(default_factory=list)
+    pack: str | None = None
 
 
 def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str, Any]:
@@ -374,6 +377,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
         raise ValueError("title and body are required")
     card_id = ulid()
     supersedes = state.cards[-1] if state.cards else state.supersedes
+    pack_id, pack_dir = pack_mod.resolve_pack_dir(broker.workspace, state.pack)
 
     sources: dict[str, SourceText] = {}
     for item in args.get("evidence") or []:
@@ -382,6 +386,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
             sources[ref] = fetch_source(broker, ref)
 
     with broker.db() as con:
+        api.require_layer(con, state.trigger.layer)
         known = {
             r[0]
             for r in con.execute(
@@ -395,6 +400,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
         report = []
         evidence_ids = []
         private = state.private or bool(args.get("private"))
+        card_file: Path | None = None
         con.execute("BEGIN")
         try:
             for item in args.get("evidence") or []:
@@ -436,10 +442,12 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
             }
             if args.get("_agent"):
                 card_attrs["agent"] = args["_agent"]
+            visibility = "private" if private else "public"
             con.execute(
                 "INSERT INTO card (card_id, kind, layer, title, question, question_key, body_path,"
-                " window_start, window_end, as_of, session_id, supersedes, visibility, producer, attrs)"
-                " VALUES (?, 'dig', ?, ?, ?, ?, ?, ?, ?, now(), ?, ?, ?, ?, ?)",
+                " window_start, window_end, as_of, session_id, supersedes, visibility, producer,"
+                " attrs, pack)"
+                " VALUES (?, 'dig', ?, ?, ?, ?, ?, ?, ?, now(), ?, ?, ?, ?, ?, ?)",
                 [
                     card_id,
                     trig.layer,
@@ -451,9 +459,10 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
                     trig.end,
                     state.session_id,
                     supersedes,
-                    "private" if private else "public",
+                    visibility,
                     producer,
                     json.dumps(card_attrs),
+                    pack_id,
                 ],
             )
             insert_rows(
@@ -474,6 +483,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
                     etype = split_id(eid_)[0]
                 except ValueError:
                     continue
+                role = ent.get("role") or "subject"
                 if ent.get("name"):
                     con.execute(
                         "INSERT OR IGNORE INTO entity (entity_id, entity_type, name) VALUES (?, ?, ?)",
@@ -481,7 +491,7 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
                     )
                 con.execute(
                     "INSERT OR IGNORE INTO card_entity VALUES (?, ?, ?)",
-                    [card_id, eid_, ent.get("role") or "subject"],
+                    [card_id, eid_, role],
                 )
             for topic in args.get("topics") or []:
                 if con.execute("SELECT 1 FROM topic WHERE topic_id = ?", [topic]).fetchone():
@@ -492,14 +502,19 @@ def save_card(broker: Broker, state: DigState, args: dict[str, Any]) -> dict[str
             proposed = _proposed_events(
                 con, state, args.get("proposed_events") or [], producer=producer
             )
+            card_file = pack_mod.write_card_file(
+                pack_dir, pack_mod.card_meta(con, card_id), body + "\n"
+            )
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
+            if card_file is not None:
+                card_file.unlink(missing_ok=True)
             raise
-    (broker.workspace / "cards" / f"{card_id}.md").write_text(body + "\n")
     state.cards.append(card_id)
     return {
         "card_id": card_id,
+        "pack": pack_id,
         "visibility": "private" if private else "public",
         "evidence": report,
         "proposed_events": proposed,
@@ -793,14 +808,16 @@ def run(
     agent: str = DEFAULT_AGENT,
     effort: str | None = None,
     runner_cmd: list[str] | None = None,
+    pack: str | None = None,
 ) -> None:
     """Run one dig session through `agent-run`, streaming progress through `emit`."""
     cmd = runner_cmd if runner_cmd is not None else build_agent_command(agent, effort)
     target = refresh or resume
     previous = None
     parent_session = None
-    if target:
-        with broker.db() as con:
+    with broker.db() as con:
+        api.require_layer(con, trigger.layer)
+        if target:
             rows = api._rows(
                 con,
                 "SELECT c.* REPLACE (c.as_of::VARCHAR AS as_of) FROM card c WHERE c.card_id = ?",
@@ -811,11 +828,12 @@ def run(
             previous = _with_body(
                 broker, {**api.hydrate(con, rows[0]), "staleness": api.staleness(con, target)}
             )
-        parent_session = previous["session_id"]
+            parent_session = previous["session_id"]
 
     session_id = ulid()
     session_dir = broker.workspace / "sessions" / session_id
     session_dir.mkdir(parents=True)
+    resolved_pack = pack or (previous.get("pack") if previous else None)
     context: dict[str, Any] = {
         "trigger": trigger.to_json(),
         "refresh": refresh,
@@ -823,6 +841,8 @@ def run(
         "agent": agent,
         "effort": effort,
     }
+    if resolved_pack:
+        context["pack"] = resolved_pack
     (session_dir / "context.json").write_text(json.dumps(context, indent=2))
     with broker.db() as con:
         con.execute(
@@ -842,6 +862,7 @@ def run(
         trigger,
         target,
         private=bool(previous and previous["visibility"] == "private"),
+        pack=resolved_pack,
     )
     sys_instructions, notes = system_prompt(broker.vault)
     timeline = steps.Timeline(broker.vault)
@@ -978,6 +999,7 @@ def run(
                 "UPDATE session SET status = ?, agent_session_id = ?, ended_at = now() WHERE session_id = ?",
                 [status, resolved, session_id],
             )
+            pack_mod.write_session_file(broker.workspace, con, session_id)
         context["resolved_agent"] = resolved
         if stderr_lines:
             context["stderr"] = stderr_lines[-20:]
@@ -1066,6 +1088,7 @@ def emit_card_cli(
     *,
     session_id: str | None = None,
     supersedes: str | None = None,
+    pack: str | None = None,
 ) -> dict[str, Any]:
     """Validate and store a card from a headless CLI payload."""
     from region_atlas.store import WorkspaceError
@@ -1074,7 +1097,9 @@ def emit_card_cli(
         raise WorkspaceError(f"no store at {store_path(broker.workspace)}; run `region-atlas init`")
     session_trig: dict[str, Any] = {}
     private = False
+    inherited_pack: str | None = None
     with broker.db() as con:
+        default_layer = api.default_layer(con)
         if session_id is not None:
             srow = con.execute(
                 "SELECT trigger FROM session WHERE session_id = ?", [session_id]
@@ -1083,20 +1108,22 @@ def emit_card_cli(
                 raise ValueError(f"unknown session {session_id}")
             session_trig = (json.loads(srow[0] or "{}")).get("trigger") or {}
             prior = con.execute(
-                "SELECT card_id, visibility FROM card WHERE session_id = ?"
+                "SELECT card_id, visibility, pack FROM card WHERE session_id = ?"
                 " ORDER BY as_of DESC LIMIT 1",
                 [session_id],
             ).fetchone()
             if prior is not None:
                 supersedes = prior[0]
                 private = prior[1] == "private"
+                inherited_pack = prior[2]
         if supersedes is not None:
             crow = con.execute(
-                "SELECT visibility FROM card WHERE card_id = ?", [supersedes]
+                "SELECT visibility, pack FROM card WHERE card_id = ?", [supersedes]
             ).fetchone()
             if crow is None:
                 raise ValueError(f"no card {supersedes}")
             private = private or crow[0] == "private"
+            inherited_pack = inherited_pack or crow[1]
 
     places = _normalize_places(payload.get("places") or session_trig.get("places") or [])
     if not places:
@@ -1113,7 +1140,7 @@ def emit_card_cli(
     trigger = Trigger.from_json(
         {
             "places": [p["place_id"] for p in places],
-            "layer": payload.get("layer") or session_trig.get("layer") or "research",
+            "layer": payload.get("layer") or session_trig.get("layer") or default_layer,
             "start": start_s,
             "end": end_s,
             "topic": payload.get("topic") or session_trig.get("topic") or api.ALL_TOPICS,
@@ -1125,7 +1152,8 @@ def emit_card_cli(
         }
     )
     normalized = {**payload, "places": places, "evidence": payload.get("evidence") or []}
-    state = DigState(session_id, trigger, supersedes, private=private)
+    resolved_pack = pack or payload.get("pack") or inherited_pack
+    state = DigState(session_id, trigger, supersedes, private=private, pack=resolved_pack)
     return save_card(broker, state, normalized)
 
 
@@ -1146,8 +1174,9 @@ def register_view(
     evidence: list[dict[str, str]] | None = None,
     private: bool = False,
     producer: str = "cli",
+    pack: str | None = None,
 ) -> dict[str, Any]:
-    """Copy a standalone HTML view into `<workspace>/views/<slug>/` and index it on the map."""
+    """Copy a standalone HTML view into `<packs_dir>/<pack>/views/<slug>/` and index it on the map."""
     from region_atlas.store import WorkspaceError
 
     if not store_path(broker.workspace).exists():
@@ -1157,8 +1186,6 @@ def register_view(
     clean_title = title.strip()
     if not clean_title:
         raise ValueError("title is required")
-    if layer is not None and layer not in api.LAYERS:
-        raise ValueError(f"unknown layer: {layer}")
     if window_start and window_end and window_end < window_start:
         raise ValueError("window_end is before window_start")
     norm_places = _normalize_places(places)
@@ -1169,6 +1196,7 @@ def register_view(
     raw = source_html.read_bytes()
     if not raw:
         raise ValueError("view HTML file is empty")
+    pack_id, pack_dir = pack_mod.resolve_pack_dir(broker.workspace, pack)
     digest = hashlib.sha256(raw).hexdigest()
     files: dict[str, bytes | None] = {"index.html": raw}
     card_id = ulid()
@@ -1203,12 +1231,15 @@ def register_view(
         if ref and ref not in sources:
             sources[ref] = fetch_source(broker, ref)
 
-    view_dir = broker.workspace / "views" / slug
-    if view_dir.is_symlink():
-        raise ValueError("view directory cannot be a symlink")
-    view_dir.mkdir(parents=True, exist_ok=True)
-
     with broker.db() as con:
+        if layer is not None:
+            api.require_layer(con, layer)
+        other_pack = con.execute(
+            "SELECT DISTINCT pack FROM card WHERE kind = 'view' AND attrs->>'slug' = ? AND pack <> ?",
+            [slug, pack_id],
+        ).fetchone()
+        if other_pack is not None:
+            raise ValueError(f"view slug {slug!r} is already owned by pack {other_pack[0]!r}")
         known = {
             r[0]
             for r in con.execute(
@@ -1230,6 +1261,12 @@ def register_view(
         is_private = private or bool(prev and prev[1] == "private")
         report = []
         evidence_ids = []
+
+        view_dir = pack_dir / "views" / slug
+        if view_dir.is_symlink():
+            raise ValueError("view directory cannot be a symlink")
+        view_dir.mkdir(parents=True, exist_ok=True)
+
         con.execute("BEGIN")
         try:
             for item in evidence or []:
@@ -1261,10 +1298,11 @@ def register_view(
                         ),
                     }
                 )
+            visibility = "private" if is_private else "public"
             con.execute(
                 "INSERT INTO card (card_id, kind, layer, title, pointer, window_start, window_end,"
-                " as_of, supersedes, visibility, producer, attrs)"
-                " VALUES (?, 'view', ?, ?, ?, ?, ?, now(), ?, ?, ?, ?)",
+                " as_of, supersedes, visibility, producer, attrs, pack)"
+                " VALUES (?, 'view', ?, ?, ?, ?, ?, now(), ?, ?, ?, ?, ?)",
                 [
                     card_id,
                     layer,
@@ -1273,9 +1311,10 @@ def register_view(
                     window_start,
                     window_end,
                     supersedes,
-                    "private" if is_private else "public",
+                    visibility,
                     producer,
                     json.dumps(attrs),
+                    pack_id,
                 ],
             )
             insert_rows(
@@ -1292,6 +1331,7 @@ def register_view(
             insert_rows(
                 con, "card_evidence", [{"card_id": card_id, "evidence_id": e} for e in evidence_ids]
             )
+            view_meta = pack_mod.card_meta(con, card_id)
             with (
                 tempfile.TemporaryDirectory(dir=view_dir) as staging,
                 contextlib.ExitStack() as undo,
@@ -1315,6 +1355,16 @@ def register_view(
                         pointer.unlink(missing_ok=True)
                     else:
                         staged.replace(pointer)
+                meta_pointer = view_dir / "meta.json"
+                meta_archive = view_dir / f"{card_id}.meta.json"
+                undo.callback(meta_archive.unlink, missing_ok=True)
+                if meta_pointer.is_file() or meta_pointer.is_symlink():
+                    meta_backup = Path(staging) / "meta.backup.json"
+                    os.link(meta_pointer, meta_backup, follow_symlinks=False)
+                    undo.callback(meta_backup.replace, meta_pointer)
+                elif not meta_pointer.exists():
+                    undo.callback(meta_pointer.unlink, missing_ok=True)
+                pack_mod.write_view_meta(view_dir, card_id, view_meta)
                 con.execute("COMMIT")
                 undo.pop_all()
         except Exception:
@@ -1322,6 +1372,7 @@ def register_view(
             raise
     return {
         "card_id": card_id,
+        "pack": pack_id,
         "slug": slug,
         "pointer": f"/views/{slug}",
         "supersedes": supersedes,
@@ -1339,7 +1390,7 @@ def list_views(con: duckdb.DuckDBPyConnection, q: str = "") -> list[dict[str, An
         """
         SELECT c.card_id, c.kind, c.layer, c.title, c.question, c.question_key, c.pointer, c.body_path,
                c.window_start, c.window_end, c.as_of::VARCHAR AS as_of, c.session_id, c.supersedes,
-               c.status, c.visibility, c.producer, c.attrs
+               c.status, c.visibility, c.producer, c.attrs, c.pack
         FROM card c
         WHERE c.kind = 'view' AND NOT EXISTS (SELECT 1 FROM card n WHERE n.supersedes = c.card_id)
           AND (contains(lower(c.title), lower(?)) OR contains(lower(c.attrs->>'slug'), lower(?))
@@ -1365,7 +1416,9 @@ def show_view(broker: Broker, target: str) -> dict[str, Any]:
             raise ValueError(f"no active view {target}")
         card = api.hydrate(con, rows[0])
     attrs = card["attrs"]
-    data = api.archive_text(broker.workspace, "views", attrs.get("data_file"))
+    data = api.archive_text(
+        broker.workspace, "views", attrs.get("data_file"), pack_name=card.get("pack")
+    )
     card.update(
         slug=attrs.get("slug"),
         markdown=api.card_body(broker.workspace, card),
@@ -1387,13 +1440,13 @@ def search_cards(
 ) -> list[dict[str, Any]]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    if layer is not None and layer not in api.LAYERS:
-        raise ValueError(f"unknown layer: {layer}")
-    if kind is not None and kind not in {"dig", "view", "highlight", "reading"}:
+    if kind is not None and kind not in {"dig", "view", "highlight", "reading", "note"}:
         raise ValueError(f"unknown kind: {kind}")
     needle = query.strip().lower()
     out = []
     with connect(broker.workspace, read_only=True) as con:
+        if layer is not None:
+            api.require_layer(con, layer)
         footprints = []
         if places:
             api.require_places(con, places)

@@ -2,6 +2,9 @@
 # gaps mark its coverage, how events aggregate, and a definition version. `inferred` events are
 # never allowed in a metric. `place_sources` (default: `sources`) are the sources that attribute
 # events to places; only their gaps mark place rows.
+# `aggregate` is `count`, `sum_value_usd`, or `sum_value`; `sum_value` sums the native `value` of
+# events whose `currency` equals the metric's required `currency`. `label` names the metric in
+# card titles (default: the metric ID).
 
 [metrics.papers]
 event_types = ["work.published"]
@@ -43,6 +46,7 @@ aggregate = "count"
 scope_kind = "place"
 version = 2
 description = "Company rounds (Form D, operating companies only) by issuers headquartered in the place"
+label = "company rounds"
 
 [metrics.round_usd]
 event_types = ["round.closed"]
@@ -53,6 +57,7 @@ aggregate = "sum_value_usd"
 scope_kind = "place"
 version = 2
 description = "Amount sold in company rounds by issuers headquartered in the place"
+label = "raised in company rounds"
 
 [metrics.fund_usd]
 event_types = ["fund.closed"]
@@ -63,6 +68,7 @@ aggregate = "sum_value_usd"
 scope_kind = "place"
 version = 1
 description = "Amount sold by pooled funds and financial vehicles (trusts, insurance separate accounts) in the place"
+label = "raised by funds and vehicles"
 
 [metrics.capital_flow]
 event_types = ["round.closed"]

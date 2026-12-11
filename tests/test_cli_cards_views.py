@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from region_atlas import dig, server
 from region_atlas.cli import app
-from region_atlas.store import data_dir, default_env_path, init_workspace
+from region_atlas.store import data_dir, default_env_path, init_workspace, packs_dir
 
 runner = CliRunner()
 
@@ -180,7 +180,7 @@ def test_view_register_supersedes_and_serves_sandboxed_html(tmp_path: Path) -> N
     v2 = json.loads(r2.stdout)
     assert v2["supersedes"] == v1["card_id"]
     assert v2["visibility"] == "private"
-    assert (ws / "views" / "phd-atlas" / f"{v1['card_id']}.html").is_file()
+    assert (packs_dir(ws) / "ai-bio" / "views" / "phd-atlas" / f"{v1['card_id']}.html").is_file()
 
     listed = runner.invoke(app, ["--json", "view", "list"])
     assert listed.exit_code == 0

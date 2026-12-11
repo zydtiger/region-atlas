@@ -6,9 +6,14 @@ code adds detail the design left open.
 ## Flow
 
 ```text
-sources ──ingest/*.py──▶ store.duckdb (entity, event, edges, relation, series, evidence)
+<packs_dir> (places.toml, <pack>/{pack.toml, cards/*.md, views/<slug>/, events/*.jsonl, series/*.jsonl})
+  + optional vault_overlays + $XDG_DATA_HOME/region-atlas/{evidence/sha256, sessions}
                                │
-                     metrics.py (full rebuild)
+                     pack.py (index rebuild)  ◀── file-first writes (dig.py, ingest/*.py)
+                               ▼
+                         store.duckdb (derived read-model index)
+                               │
+                     metrics.py (full rebuild: count, sum_value_usd, sum_value)
                                ▼
                          metric table ──api.py──▶ server.py ──▶ web/ (map + card stream)
                                                      │
@@ -18,21 +23,60 @@ sources ──ingest/*.py──▶ store.duckdb (entity, event, edges, relation,
                                 --permissions read-only, --output events)
 ```
 
+## Domain packs and configuration
+
+Domain schemas and deliverables live as self-contained plain files under `<packs_dir>`, while
+machine runtime state (`store.duckdb`, `evidence/sha256/`, `sessions/`) stays under
+`$XDG_DATA_HOME/region-atlas`. `store.duckdb` is a pure derived index: deleting it loses no domain
+data, and `region-atlas index` rebuilds every table offline when evidence snapshots exist in
+`evidence/sha256/`.
+
+- **Config resolution (`store.load_config`):** `$REGION_ATLAS_PACKS_DIR` overrides `packs_dir`
+  from `$XDG_CONFIG_HOME/region-atlas/config.toml` (`packs_dir`, `default_pack`, optional
+  `vault_overlays`, expanding `~`), falling back to `$XDG_DATA_HOME/region-atlas/packs`.
+- **Shared geography (`<packs_dir>/places.toml`):** Defines canonical places, aliases, hub match
+  rules, and dated `place_relation` edges across all mounted packs. `init` materializes it (and
+  seed `<packs_dir>/ai-bio/pack.toml`) from bundled `registry/*.toml` when `<packs_dir>` has no
+  packs yet.
+- **Pack layout (`<packs_dir>/<pack>/`):**
+  - `pack.toml`: declares `pack.id`, `layers.<id>` (`label`, `color`, `window_days`,
+    `place_metrics`, `corridor_metric`, `order`), `event_types`, `metrics` (with optional `label`
+    and `currency`), `topics`, and `topic_map`. Duplicate `layer`, `event_type`, `metric_id`,
+    `topic_id`, or view `slug` across mounted packs fail fast.
+  - `cards/<card_id>.md`: UTF-8 Markdown with YAML frontmatter carrying card metadata, `places`,
+    `entities`, `topics`, and `evidence` (`source_ref`, `quote`, `claim`, `verified`,
+    `snapshot_path`), followed by the Markdown body.
+  - `views/<slug>/`: immutable `<card_id>.html` (plus optional `<card_id>.md` and `<card_id>.json`)
+    paired with `<card_id>.meta.json` and atomic active pointers (`index.html`, `index.md`,
+    `data.json`, `meta.json`).
+  - `events/<source>.jsonl` and `series/<source>.jsonl`: deterministic NDJSON records (`entity`,
+    `alias`, `relation`, `event` with inline edges, `ingest_window`, `source_gap`, `import_log`,
+    non-dig/non-view `card`, and `series`) written after ingest jobs and during migration.
+- **Read-only `vault_overlays`:** Markdown notes under configured overlay directories that declare
+  `places:` in YAML frontmatter index as `kind = 'note'`, `visibility = 'private'` cards without
+  copying or mutating the source files.
+- **Migration (`region-atlas migrate`):** Exports a legacy `store.duckdb` workspace (`cards/`,
+  `views/`, events, series, windows, gaps, sessions) into self-contained pack files, runs
+  `region-atlas index`, verifies exact table-count and metric-sum parity against the legacy store,
+  and removes legacy `cards/`, `views/`, and `opinion/` only when `--prune-legacy` is passed.
+
 ## Store
 
-`schema.sql` holds every table in "## Keys" plus four the design implies:
+`schema.sql` holds every table in "## Keys" plus five the design implies:
 
 | Table | Why |
 | --- | --- |
-| `event_type`, `metric_def`, `topic`, `topic_map` | The registries, loaded from `registry/*.toml` on `init` |
+| `layer_def`, `event_type`, `metric_def`, `topic`, `topic_map` | Pack registries, loaded from `<packs_dir>/*/pack.toml` on `init` and `index` |
 | `source_gap` | A source's reported failure for a period; marks metric `coverage` |
 | `ingest_window` | Periods a job covered, so an uncovered period shows as no data, not zero |
 | `import_log` | Digest runs already imported, keyed by run directory |
 
 Additions to "## Keys" columns: `place_relation.regime` names the regime of a `treated_as` row;
 `metric.direction` is part of the key so both directions of a corridor coexist (`''` for places);
-`event.title` holds a display label; `entity.kind` holds the place level, `org_kind`, or the
-instrument `branch`. Corridor rows are not entities; their IDs are derived on demand.
+`metric_def.currency` locks `sum_value` metrics to one native currency and `metric_def.label`
+supplies the display name; `card.pack` records the owning pack; `event.title` holds a display
+label; `entity.kind` holds the place level, `org_kind`, or the instrument `branch`. Corridor rows
+are not entities; their IDs are derived on demand.
 
 Dates are `DATE`; timestamps are `TIMESTAMPTZ` and are cast to text before leaving DuckDB.
 
@@ -47,18 +91,21 @@ after the first document seen for its RIN and keeps that ID; later documents bec
 
 ## Places and roll-up
 
-Seed places, their parents, and the hub matching rules live in `registry/places.toml`. A hub
-attributes sources by OpenAlex institution distance and country, US ZIP prefix, or EDGAR
-city and state or country code. `store.rollup_cte()` expands each `event_place` row to every
-ancestor reachable through `place_relation` rows valid on the event date; `treated_as` rows
-count only when a regime is named. Weights from distinct leaves add, so a paper split across
-Boston and the Bay Area counts once for the US.
+Places, their parents, and the hub matching rules live in `<packs_dir>/places.toml` (seeded from
+bundled `registry/places.toml` on `init`). A hub attributes sources by OpenAlex institution
+distance and country, US ZIP prefix, or EDGAR city and state or country code. `store.rollup_cte()`
+expands each `event_place` row to every ancestor reachable through `place_relation` rows valid on
+the event date; `treated_as` rows count only when a regime is named. Weights from distinct leaves
+add, so a paper split across Boston and the Bay Area counts once for the US.
 
 ## Metrics
 
 `metrics.build` rebuilds the table for week, month, and quarter grains, both countings, every
 topic and its ancestors (`topic:*` is every event), and every scope: places through the
 roll-up, World (`place:m49:001`, every event including those without a place), and corridors.
+Aggregations support `count`, `sum_value_usd`, and currency-locked `sum_value` (`e.currency =
+m.currency AND e.value IS NOT NULL`, requiring a non-null `currency` on `metric_def`) so non-USD
+packs aggregate natively without mixing units.
 A corridor row pairs an origin with a destination, or an issuer with a target, at the same
 place level, and records `direction`. Events with `derivation` outside the metric's list
 (always excluding `inferred`) and superseded events are left out. One event weighs at most 1
@@ -92,10 +139,14 @@ bubble; selecting one rings its members at the current level (membership dated t
 end) and puts the bloc's metric cards first. The window picks the grain: weeks up to half a
 year, months up to three years, then quarters.
 
+Each layer's label, color, default span (`window_days`), place metrics, corridor metric, and
+order come from `layer_def` (exposed by `/api/meta` via `layers`, `layer_defs`, and
+`metric_labels`), so mounting a new pack adds its layers to the API and UI without code edits.
 Each layer opens on its own default window (`api.layer_windows`), which ends at the layer's
-latest data and spans 8 weeks for research, capital, and opinion, 3 years for policy, and 10
-years for talent. Once the user sets dates, switching layers keeps them; an empty window says
-so in the stream with the layer's data range and an offer to show its default window.
+latest data and spans its configured `window_days` (for the seed `ai-bio` pack: 56 days for
+research, capital, and opinion, 1096 days for policy, and 3653 days for talent). Once the user
+sets dates, switching layers keeps them; an empty window says so in the stream with the layer's
+data range and an offer to show its default window.
 
 The UI orders the stream with the pinned card first, then metric cards, view and dig syntheses,
 instrument and market cards, and highlight and reading cards. Place metrics stay in registry
@@ -154,8 +205,9 @@ with `--permissions read-only --output events` in a subprocess:
 - The runner returns one structured card JSON block in its final reply. `dig.py` extracts it,
   fetches each evidence source (`evidence/sha256/` snapshot, `work:arxiv:` abstract page, or
   vault file), verifies each quotation with `evidence.locate`, marks the card `private` if any
-  step or evidence touched the vault, and writes `cards/<id>.md`. `proposed_events` are stored as
-  `inferred`.
+  step or evidence touched the vault, and writes self-contained YAML frontmatter + Markdown to
+  `<packs_dir>/<pack>/cards/<id>.md` before indexing `store.duckdb`. `proposed_events` are stored
+  as `inferred`.
 
 The server answers only requests whose `Host` is 127.0.0.1, localhost, or [::1] on its port,
 which defeats DNS rebinding, and POSTs must come from the same origin.
@@ -209,23 +261,26 @@ These CLI commands skip loading `$XDG_CONFIG_HOME/region-atlas/env`.
   counts. `--topic` selects the topic and `--public-only` filters the syntheses by visibility.
 - `sql` runs `dig.query_con` on a read-only connection with external access disabled inside
   a rolled-back transaction and caps output at 200 rows.
-- `card search` returns active cards with excerpts and evidence counts. It matches text
-  case-insensitively in titles, questions, summaries, archived Markdown, evidence quotations
-  and claims, and card attributes. Filters include place (with ancestors and descendants),
-  layer, kind, topic (with descendants), and public visibility.
+- `card search` returns active cards (including `note` cards from `vault_overlays`) with excerpts
+  and evidence counts. It matches text case-insensitively in titles, questions, summaries,
+  archived Markdown, evidence quotations and claims, and card attributes. Filters include place
+  (with ancestors and descendants), layer (validated against `layer_def`), kind, topic (with
+  descendants), and public visibility.
 - `card emit`, `card show`, and `card export` handle card storage, inspection, and draft export.
-  Emission validates places, checks quotations with `evidence.locate`, and preserves `private`
-  visibility across `supersedes`.
-- `view register` takes standalone HTML and optional `--markdown` and `--data` companions.
-  Under `views/<slug>/`, it writes immutable `<card_id>.{html,md,json}` archives for the supplied
-  files and atomically replaces each current pointer (`index.html`, `index.md`, `data.json`).
+  Emission accepts `--pack` (defaulting to `default_pack`), validates places and layer, checks
+  quotations with `evidence.locate`, writes `<packs_dir>/<pack>/cards/<card_id>.md` with YAML
+  frontmatter, and preserves `private` visibility across `supersedes`.
+- `view register` takes standalone HTML and optional `--markdown` and `--data` companions, plus
+  optional `--pack`. Slugs are unique across all packs. Under `<packs_dir>/<pack>/views/<slug>/`,
+  it writes immutable `<card_id>.{html,md,json,meta.json}` archives for the supplied files and
+  atomically replaces each current pointer (`index.html`, `index.md`, `data.json`, `meta.json`).
   Re-registering the slug supersedes its active card, inherits private visibility, and removes
   the pointers for omitted companions. If registration fails, it rolls back the database
   transaction, restores the previous pointers, and removes the new archives.
 - `view list` lists active views. `view show <slug_or_card_id>` resolves an active revision and
   returns its metadata, archived Markdown text, and parsed JSON data when present.
 
-The local server serves the active files at `/views/<slug>` (HTML), `/views/<slug>.md`
-(Markdown), and `/views/<slug>.json` (JSON). These routes use `Content-Security-Policy: sandbox`
-with scripts allowed and an opaque origin, which isolates view scripts from the map's same-origin
-`/api/*` endpoints.
+The local server resolves active view files from `<packs_dir>/<pack>/views/<slug>/` via `card.pack`
+and serves them at `/views/<slug>` (HTML), `/views/<slug>.md` (Markdown), and `/views/<slug>.json`
+(JSON). These routes use `Content-Security-Policy: sandbox` with scripts allowed and an opaque
+origin, which isolates view scripts from the map's same-origin `/api/*` endpoints.
